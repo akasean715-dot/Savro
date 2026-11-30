@@ -60,8 +60,8 @@ app.post('/api/auth/forgot-password/request',async(req,res)=>{try{
  const email=String(req.body?.email||'').trim().toLowerCase();if(!validEmail(email))return res.status(400).json({message:'Enter a valid email address.'});
  const [users]=await pool.query('SELECT id FROM users WHERE email=? LIMIT 1',[email]);
  if(users.length){
-  const [existing]=await pool.query('SELECT last_sent_at FROM password_reset_otps WHERE email=?',[email]);
-  if(existing.length&&Date.now()-new Date(existing[0].last_sent_at).getTime()<60000)return res.status(429).json({message:'Please wait a minute before requesting another code.'});
+  const [existing]=await pool.query('SELECT (TIMESTAMPDIFF(SECOND,last_sent_at,UTC_TIMESTAMP(3)) < 60) AS resend_blocked FROM password_reset_otps WHERE email=?',[email]);
+  if(existing.length&&Number(existing[0].resend_blocked)===1)return res.status(429).json({message:'Please wait a minute before requesting another code.'});
   const otp=String(crypto.randomInt(0,1000000)).padStart(6,'0');
   await sendResetOtp(email,otp);
   await pool.query(`INSERT INTO password_reset_otps(email,otp_hash,expires_at,attempts,last_sent_at,verified_token_hash,verified_expires_at,request_ip) VALUES(?,?,DATE_ADD(UTC_TIMESTAMP(3),INTERVAL 10 MINUTE),0,UTC_TIMESTAMP(3),NULL,NULL,?) ON DUPLICATE KEY UPDATE otp_hash=VALUES(otp_hash),expires_at=VALUES(expires_at),attempts=0,last_sent_at=VALUES(last_sent_at),verified_token_hash=NULL,verified_expires_at=NULL,request_ip=VALUES(request_ip)`,[email,resetHash(`${email}:${otp}:${process.env.JWT_SECRET}`),String(req.ip||'').slice(0,64)]);
@@ -70,14 +70,14 @@ app.post('/api/auth/forgot-password/request',async(req,res)=>{try{
  }catch(e){console.error('Password reset request failed:',e.message);res.status(e.message.includes('not configured')?503:502).json({message:e.message.includes('not configured')?e.message:'Could not send the verification code. Please try again later.'})}});
 app.post('/api/auth/forgot-password/verify',async(req,res)=>{try{
  const email=String(req.body?.email||'').trim().toLowerCase(),otp=String(req.body?.otp||'').trim();if(!validEmail(email)||!/^\d{6}$/.test(otp))return res.status(400).json({message:'Enter the email address and six-digit code.'});
- const [rows]=await pool.query('SELECT * FROM password_reset_otps WHERE email=?',[email]);if(!rows.length)return res.status(400).json({message:'The code is invalid or expired. Request a new code.'});const row=rows[0];if(new Date(row.expires_at).getTime()<=Date.now())return res.status(400).json({message:'The code has expired. Request a new one.'});if(Number(row.attempts)>=5)return res.status(429).json({message:'Too many incorrect attempts. Request a new code.'});
+ const [rows]=await pool.query('SELECT *, (expires_at <= UTC_TIMESTAMP(3)) AS otp_expired FROM password_reset_otps WHERE email=?',[email]);if(!rows.length)return res.status(400).json({message:'The code is invalid or expired. Request a new code.'});const row=rows[0];if(Number(row.otp_expired)===1)return res.status(400).json({message:'The code has expired. Request a new one.'});if(Number(row.attempts)>=5)return res.status(429).json({message:'Too many incorrect attempts. Request a new code.'});
  const expected=resetHash(`${email}:${otp}:${process.env.JWT_SECRET}`);if(!crypto.timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(row.otp_hash,'hex'))){await pool.query('UPDATE password_reset_otps SET attempts=attempts+1 WHERE email=?',[email]);return res.status(400).json({message:'The code is incorrect. Please try again.'});}
  const resetToken=crypto.randomBytes(32).toString('hex');await pool.query('UPDATE password_reset_otps SET otp_hash=?,verified_token_hash=?,verified_expires_at=DATE_ADD(UTC_TIMESTAMP(3),INTERVAL 10 MINUTE),expires_at=UTC_TIMESTAMP(3) WHERE email=?',[resetHash(`used:${crypto.randomBytes(16).toString('hex')}`),resetHash(resetToken),email]);res.json({resetToken,message:'Code verified. You can now choose a new password.'});
  }catch(e){console.error('OTP verification failed:',e.message);res.status(500).json({message:'Could not verify the code. Please try again.'})}});
 app.post('/api/auth/forgot-password/reset',async(req,res)=>{try{
  const email=String(req.body?.email||'').trim().toLowerCase(),token=String(req.body?.resetToken||''),password=String(req.body?.newPassword||'');if(!validEmail(email)||token.length!==64||password.length<8||password.length>128)return res.status(400).json({message:'Enter a valid new password between 8 and 128 characters.'});
- const [rows]=await pool.query('SELECT verified_token_hash,verified_expires_at FROM password_reset_otps WHERE email=?',[email]);if(!rows.length||!rows[0].verified_token_hash||!rows[0].verified_expires_at||new Date(rows[0].verified_expires_at).getTime()<=Date.now())return res.status(400).json({message:'Verification expired. Please request and verify a new code.'});const expected=resetHash(token),stored=rows[0].verified_token_hash;if(!crypto.timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(stored,'hex')))return res.status(400).json({message:'Password reset authorization is invalid. Verify your code again.'});
- const hash=await bcrypt.hash(password,12);const conn=await pool.getConnection();try{await conn.beginTransaction();const [locked]=await conn.query('SELECT verified_token_hash,verified_expires_at FROM password_reset_otps WHERE email=? FOR UPDATE',[email]);if(!locked.length||locked[0].verified_token_hash!==stored||new Date(locked[0].verified_expires_at).getTime()<=Date.now())throw new Error('Verification expired. Please request and verify a new code.');await conn.query('UPDATE users SET password_hash=? WHERE email=?',[hash,email]);await conn.query('DELETE FROM password_reset_otps WHERE email=?',[email]);await conn.commit();}catch(err){await conn.rollback();throw err}finally{conn.release()}res.json({message:'Password reset successfully. Please sign in with your new password.'});
+ const [rows]=await pool.query('SELECT verified_token_hash,verified_expires_at, (verified_expires_at <= UTC_TIMESTAMP(3)) AS verification_expired FROM password_reset_otps WHERE email=?',[email]);if(!rows.length||!rows[0].verified_token_hash||!rows[0].verified_expires_at||Number(rows[0].verification_expired)===1)return res.status(400).json({message:'Verification expired. Please request and verify a new code.'});const expected=resetHash(token),stored=rows[0].verified_token_hash;if(!crypto.timingSafeEqual(Buffer.from(expected,'hex'),Buffer.from(stored,'hex')))return res.status(400).json({message:'Password reset authorization is invalid. Verify your code again.'});
+ const hash=await bcrypt.hash(password,12);const conn=await pool.getConnection();try{await conn.beginTransaction();const [locked]=await conn.query('SELECT verified_token_hash,verified_expires_at, (verified_expires_at <= UTC_TIMESTAMP(3)) AS verification_expired FROM password_reset_otps WHERE email=? FOR UPDATE',[email]);if(!locked.length||locked[0].verified_token_hash!==stored||Number(locked[0].verification_expired)===1)throw new Error('Verification expired. Please request and verify a new code.');await conn.query('UPDATE users SET password_hash=? WHERE email=?',[hash,email]);await conn.query('DELETE FROM password_reset_otps WHERE email=?',[email]);await conn.commit();}catch(err){await conn.rollback();throw err}finally{conn.release()}res.json({message:'Password reset successfully. Please sign in with your new password.'});
  }catch(e){console.error('Password reset failed:',e.message);res.status(e.message.includes('expired')?400:500).json({message:e.message.includes('expired')?e.message:'Could not reset the password. Please try again.'})}});
 app.get('/api/auth/me',auth,(req,res)=>res.json({user:safeUser(req.user)}));app.post('/api/auth/logout',(_req,res)=>res.sendStatus(204));
 // Customer-owned settings are stored inside that user's existing MySQL profile JSON.
@@ -93,8 +93,8 @@ app.get('/api/invoices',auth,async(req,res)=>res.json(await listRecords('invoice
 app.post('/api/invoices',auth,async(req,res)=>{const b=req.body||{},items=Array.isArray(b.items)?b.items.map(i=>({name:String(i.name||''),qty:Number(i.qty)||0,price:Number(i.price)||0,tax:Number(i.tax)||0})):[];if(typeof b.customer?.name!=='string'||!b.customer.name.trim()||!items.length||items.some(i=>!i.name.trim()||!Number.isFinite(i.qty)||i.qty<=0||!Number.isFinite(i.price)||i.price<0||!Number.isFinite(i.tax)||i.tax<0||i.tax>100))return res.status(400).json({message:'Enter a customer name and valid invoice items. Quantities must be positive; prices non-negative; tax 0–100.'});let sourceTransaction=null,sourceTransactionRecord=null;if(b.transactionId){const tx=await getRecord('transactions',String(b.transactionId));if(!tx||tx.userId!==req.user.uid||tx.type!=='income')return res.status(400).json({message:'The selected sales transaction could not be found.'});const linked=await listRecords('invoices',req.user.uid,'date');if(linked.some(i=>String(i.transactionId||'')===String(b.transactionId)))return res.status(409).json({message:'This transaction already has an invoice.'});sourceTransaction=String(b.transactionId);sourceTransactionRecord=tx}const subtotal=items.reduce((s,i)=>s+i.qty*i.price,0),taxTotal=items.reduce((s,i)=>s+i.qty*i.price*i.tax/100,0),existing=await listRecords('invoices',req.user.uid,'date'),number=`INV-${new Date().getFullYear()}-${String(existing.length+1).padStart(4,'0')}`;const sourcePaymentStatus=String(sourceTransactionRecord?.paymentStatus||'paid').trim().toLowerCase();const invoiceStatus=sourceTransactionRecord?(sourcePaymentStatus==='pending'?'sent':'paid'):'draft';const invoice={userId:req.user.uid,number,date:b.date||new Date().toISOString(),customer:b.customer,items,status:invoiceStatus,subtotal,taxTotal,total:subtotal+taxTotal};if(sourceTransaction)invoice.transactionId=sourceTransaction;res.status(201).json(await addRecord('invoices',req.user.uid,invoice))});
 app.patch('/api/invoices/:id/status',auth,async(req,res)=>{if(!['draft','sent','paid','cancelled'].includes(req.body.status))return res.status(400).json({message:'Invalid invoice status.'});const item=await updateRecord('invoices',req.params.id,req.user.uid,{status:req.body.status});if(!item)return res.status(404).json({message:'Invoice not found.'});res.json(item)});
 app.get('/api/products',auth,async(req,res)=>res.json(await listRecords('products',req.user.uid)));
-app.post('/api/products',auth,async(req,res)=>{const b=req.body||{};if(typeof b.name!=='string'||!b.name.trim())return res.status(400).json({message:'Product name is required.'});for(const k of ['buyPrice','sellPrice','stock','lowStockAt'])if(b[k]!==undefined&&b[k]!==''&&(!Number.isFinite(Number(b[k]))||Number(b[k])<0))return res.status(400).json({message:'Prices and stock values must be non-negative numbers.'});res.status(201).json(await addRecord('products',req.user.uid,{userId:req.user.uid,name:b.name.trim(),sku:b.sku||'',category:b.category||'',buyPrice:Number(b.buyPrice)||0,sellPrice:Number(b.sellPrice)||0,stock:Number(b.stock)||0,lowStockAt:b.lowStockAt===''||b.lowStockAt===undefined?5:Number(b.lowStockAt)}))});
-app.patch('/api/products/:id',auth,async(req,res)=>{const allowed=['name','sku','category','buyPrice','sellPrice','stock','lowStockAt'],u=Object.fromEntries(Object.entries(req.body||{}).filter(([k])=>allowed.includes(k)));if(!Object.keys(u).length)return res.status(400).json({message:'No valid product fields supplied.'});if('name'in u&&!String(u.name).trim())return res.status(400).json({message:'Product name cannot be empty.'});for(const k of ['buyPrice','sellPrice','stock','lowStockAt'])if(k in u){u[k]=Number(u[k]);if(!Number.isFinite(u[k])||u[k]<0)return res.status(400).json({message:'Prices and stock values must be non-negative numbers.'})}if('name'in u)u.name=String(u.name).trim();const item=await updateRecord('products',req.params.id,req.user.uid,u);if(!item)return res.status(404).json({message:'Product not found.'});res.json(item)});
+app.post('/api/products',auth,async(req,res)=>{const b=req.body||{};if(typeof b.name!=='string'||!b.name.trim())return res.status(400).json({message:'Product name is required.'});for(const k of ['buyPrice','sellPrice','stock','lowStockAt'])if(b[k]!==undefined&&b[k]!==''&&(!Number.isFinite(Number(b[k]))||Number(b[k])<0))return res.status(400).json({message:'Prices and stock values must be non-negative numbers.'});const barcode=String(b.barcode||'').trim().slice(0,128);if(barcode){const existing=await listRecords('products',req.user.uid);if(existing.some(p=>String(p.barcode||'').trim()===barcode))return res.status(409).json({message:'That barcode is already assigned to another product.'})}res.status(201).json(await addRecord('products',req.user.uid,{userId:req.user.uid,name:b.name.trim(),sku:b.sku||'',barcode,category:b.category||'',buyPrice:Number(b.buyPrice)||0,sellPrice:Number(b.sellPrice)||0,stock:Number(b.stock)||0,lowStockAt:b.lowStockAt===''||b.lowStockAt===undefined?5:Number(b.lowStockAt)}))});
+app.patch('/api/products/:id',auth,async(req,res)=>{const allowed=['name','sku','barcode','category','buyPrice','sellPrice','stock','lowStockAt'],u=Object.fromEntries(Object.entries(req.body||{}).filter(([k])=>allowed.includes(k)));if(!Object.keys(u).length)return res.status(400).json({message:'No valid product fields supplied.'});if('name'in u&&!String(u.name).trim())return res.status(400).json({message:'Product name cannot be empty.'});for(const k of ['buyPrice','sellPrice','stock','lowStockAt'])if(k in u){u[k]=Number(u[k]);if(!Number.isFinite(u[k])||u[k]<0)return res.status(400).json({message:'Prices and stock values must be non-negative numbers.'})}if('name'in u)u.name=String(u.name).trim();if('barcode'in u){u.barcode=String(u.barcode||'').trim().slice(0,128);if(u.barcode){const existing=await listRecords('products',req.user.uid);if(existing.some(p=>p._id!==req.params.id&&String(p.barcode||'').trim()===u.barcode))return res.status(409).json({message:'That barcode is already assigned to another product.'})}}const item=await updateRecord('products',req.params.id,req.user.uid,u);if(!item)return res.status(404).json({message:'Product not found.'});res.json(item)});
 app.delete('/api/products/:id',auth,async(req,res)=>{await pool.query('DELETE FROM records WHERE id=? AND collection_name=? AND user_id=?',[req.params.id,'products',req.user.uid]);res.sendStatus(204)});
 app.get('/api/stock-movements',auth,async(req,res)=>{const rows=await listRecords('stock_movements',req.user.uid,'createdAt',true);res.json(rows)});
 app.post('/api/products/:id/stock-movements',auth,async(req,res)=>{const b=req.body||{},type=String(b.type||'');if(!['stock_in','adjustment'].includes(type))return res.status(400).json({message:'Choose stock in or adjustment.'});const qty=Number(b.quantity);if(!Number.isFinite(qty)||qty<=0)return res.status(400).json({message:'Quantity must be greater than zero.'});if(typeof b.reason!=='string'||!b.reason.trim())return res.status(400).json({message:'A reason is required.'});const conn=await pool.getConnection();try{await conn.beginTransaction();const [rows]=await conn.query('SELECT id,user_id,data FROM records WHERE id=? AND collection_name=? AND user_id=? FOR UPDATE',[req.params.id,'products',req.user.uid]);if(!rows.length){await conn.rollback();return res.status(404).json({message:'Product not found.'})}const product={_id:rows[0].id,...parseJSON(rows[0].data)};const previous=Number(product.stock)||0;const delta=type==='stock_in'?qty:Number(b.direction)==='-1'?-qty:qty;const next=previous+delta;if(next<0){await conn.rollback();return res.status(400).json({message:'Stock cannot become negative.'})}const data={...parseJSON(rows[0].data),stock:next};await conn.query('UPDATE records SET data=? WHERE id=? AND collection_name=? AND user_id=?',[JSON.stringify(data),req.params.id,'products',req.user.uid]);const movement={userId:req.user.uid,productId:req.params.id,productName:product.name||'',sku:product.sku||'',type,quantity:Math.abs(delta),change:delta,previousStock:previous,newStock:next,reason:b.reason.trim().slice(0,500),date:new Date().toISOString()};const movementId=randomUUID();await conn.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[movementId,'stock_movements',req.user.uid,JSON.stringify(movement)]);await conn.commit();res.status(201).json({_id:movementId,...movement})}catch(e){await conn.rollback();console.error('Stock movement failed:',e.message);res.status(500).json({message:'Could not update stock. Please try again.'})}finally{conn.release()}});
@@ -189,20 +189,106 @@ app.post('/api/subscriptions/verify',auth,async(req,res)=>{
       return res.status(400).json({message:'Subscription does not match your account.'});
     }
     const secret=process.env.RAZORPAY_KEY_SECRET;
-    if(!secret)return res.status(503).json({message:'Payment verification is not configured.'});
+    if(!secret||!razorpay)return res.status(503).json({message:'Payment verification is not configured.'});
     const expected=crypto.createHmac('sha256',secret).update(`${paymentId}|${subscriptionId}`).digest();
     const received=Buffer.from(signature,'hex');
     if(received.length!==expected.length||!crypto.timingSafeEqual(received,expected)){
       return res.status(400).json({message:'Payment signature verification failed.'});
     }
-    res.json({verified:true,message:'Payment response verified. Subscription activation is being confirmed.'});
+
+    // A valid Checkout signature confirms the callback, but the subscription
+    // must be fetched from Razorpay before SAVRO unlocks paid features.
+    let remote;
+    try {
+      remote=await razorpay.subscriptions.fetch(subscriptionId);
+    } catch(fetchError) {
+      console.warn('Could not fetch subscription after verified checkout:',fetchError.message);
+      return res.status(200).json({
+        verified:true,
+        subscriptionStatus:'pending_payment',
+        message:'Payment response verified. Waiting for Razorpay subscription confirmation.'
+      });
+    }
+    if(!remote||remote.id!==subscriptionId){
+      return res.status(400).json({message:'Razorpay subscription could not be matched to this account.'});
+    }
+
+    const remoteStatus=String(remote.status||'').toLowerCase();
+    const statusMap={active:'active',halted:'past_due',cancelled:'cancelled',completed:'cancelled'};
+    const confirmedStatus=statusMap[remoteStatus];
+    if(confirmedStatus){
+      const endTimestamp=Number(remote.current_end||remote.end_at||0);
+      const patch={subscriptionStatus:confirmedStatus};
+      if(endTimestamp>0)patch.subscriptionEndsAt=new Date(endTimestamp*1000).toISOString();
+      await updateUserProfile(req.user.uid,patch);
+    }
+
+    res.json({
+      verified:true,
+      subscriptionStatus:confirmedStatus||'pending_payment',
+      message:confirmedStatus==='active'
+        ?'Your subscription is active.'
+        :'Payment response verified. Waiting for Razorpay to activate the subscription.'
+    });
   } catch(e) {
     console.error('Subscription verification failed:',e.message);
     res.status(500).json({message:'Could not verify the payment response.'});
   }
 });
+
 app.post('/api/subscriptions/cancel',auth,async(req,res)=>{if(!razorpay||!req.user.razorpaySubscriptionId)return res.status(400).json({message:'No active Razorpay subscription.'});const c=await razorpay.subscriptions.cancel(req.user.razorpaySubscriptionId,{cancel_at_cycle_end:1});if(c?.current_end)await updateUserProfile(req.user.uid,{subscriptionEndsAt:new Date(c.current_end*1000).toISOString()});res.json({message:'Subscription cancellation scheduled for the end of the billing cycle.'})});
-app.post('/api/payments/razorpay/webhook',express.raw({type:'application/json'}),async(req,res)=>{try{const secret=process.env.RAZORPAY_WEBHOOK_SECRET;if(!secret)return res.status(503).send('Webhook secret not configured');const sig=req.headers['x-razorpay-signature'],expected=crypto.createHmac('sha256',secret).update(req.rawBody||Buffer.from(JSON.stringify(req.body))).digest('hex');if(typeof sig!=='string'||!/^[a-f0-9]{64}$/i.test(sig))return res.status(401).send('Invalid signature');const a=Buffer.from(sig,'hex'),b=Buffer.from(expected,'hex');if(a.length!==b.length||!crypto.timingSafeEqual(a,b))return res.status(401).send('Invalid signature');const event=req.body&&typeof req.body==='object'?req.body:JSON.parse((req.rawBody||req.body).toString('utf8')),entity=event?.payload?.subscription?.entity,id=entity?.id;const statusMap={'subscription.activated':'active','subscription.charged':'active','subscription.halted':'past_due','subscription.cancelled':'cancelled','subscription.completed':'cancelled'},status=statusMap[event.event];if(id&&status){const [rows]=await pool.query('SELECT id,profile FROM users');for(const row of rows){const p=parseJSON(row.profile)||{};if(p.razorpaySubscriptionId===id)await updateUserProfile(row.id,{subscriptionStatus:status,subscriptionEndsAt:entity.end_at?new Date(entity.end_at*1000).toISOString():null})}}res.sendStatus(200)}catch(e){console.error('Webhook error',e.message);res.sendStatus(500)}});
+app.post('/api/payments/razorpay/webhook',async(req,res)=>{
+  try {
+    const secret=process.env.RAZORPAY_WEBHOOK_SECRET;
+    if(!secret)return res.status(503).send('Webhook secret not configured');
+
+    // express.json captures the exact request bytes in req.rawBody above.
+    // Verify those bytes; never verify a re-serialized JSON object.
+    const raw=req.rawBody;
+    const signature=req.headers['x-razorpay-signature'];
+    if(!raw||typeof signature!=='string'||!/^[a-f0-9]{64}$/i.test(signature)){
+      return res.status(401).send('Invalid signature');
+    }
+    const expected=crypto.createHmac('sha256',secret).update(raw).digest();
+    const received=Buffer.from(signature,'hex');
+    if(received.length!==expected.length||!crypto.timingSafeEqual(received,expected)){
+      return res.status(401).send('Invalid signature');
+    }
+
+    const event=req.body&&typeof req.body==='object'?req.body:JSON.parse(raw.toString('utf8'));
+    const entity=event?.payload?.subscription?.entity;
+    const subscriptionId=entity?.id;
+    const statusMap={
+      'subscription.activated':'active',
+      'subscription.charged':'active',
+      'subscription.resumed':'active',
+      'subscription.halted':'past_due',
+      'subscription.cancelled':'cancelled',
+      'subscription.completed':'cancelled'
+    };
+    const status=statusMap[event.event];
+
+    if(subscriptionId&&status){
+      const [rows]=await pool.query('SELECT id,profile FROM users');
+      for(const row of rows){
+        const profile=parseJSON(row.profile)||{};
+        if(profile.razorpaySubscriptionId!==subscriptionId)continue;
+        const patch={subscriptionStatus:status};
+        const endTimestamp=Number(entity.current_end||entity.end_at||0);
+        if(endTimestamp>0)patch.subscriptionEndsAt=new Date(endTimestamp*1000).toISOString();
+        await updateUserProfile(row.id,patch);
+        break;
+      }
+    }
+
+    // Acknowledge valid, unrelated, or already-processed events so Razorpay
+    // does not retry events SAVRO does not need.
+    return res.sendStatus(200);
+  } catch(e) {
+    console.error('Webhook error',e.message);
+    return res.sendStatus(500);
+  }
+});
 app.get('/api/admin/users',auth,adminOnly,async(_req,res)=>{const [rows]=await pool.query('SELECT * FROM users ORDER BY created_at DESC');res.json(rows.map(userShape).map(safeUser))});
 app.patch('/api/admin/users/:id/status',auth,adminOnly,async(req,res)=>{if(!['active','past_due','cancelled','none','pending_payment'].includes(req.body.subscriptionStatus))return res.status(400).json({message:'Invalid subscription status. Use the admin trial-extension action to grant trial access.'});const user=await getUser(req.params.id);if(!user)return res.status(404).json({message:'User not found.'});await updateUserProfile(req.params.id,{subscriptionStatus:req.body.subscriptionStatus});res.json(safeUser(await getUser(req.params.id)))});
 app.post('/api/admin/users/:id/extend-trial',auth,adminOnly,async(req,res)=>{const days=Number(req.body?.days??30);if(!Number.isInteger(days)||days<1||days>365)return res.status(400).json({message:'Trial extension must be between 1 and 365 days.'});const user=await getUser(req.params.id);if(!user)return res.status(404).json({message:'User not found.'});const currentEnd=user.trialEndsAt?new Date(user.trialEndsAt):new Date();const base=Number.isFinite(currentEnd.getTime())&&currentEnd.getTime()>Date.now()?currentEnd:new Date();const trialEndsAt=new Date(base.getTime()+days*86400000).toISOString();await updateUserProfile(req.params.id,{subscriptionStatus:'trial',trialEndsAt,subscriptionPlan:null,subscriptionEndsAt:null});res.json({user:safeUser(await getUser(req.params.id)),message:`Trial extended by ${days} days.`})});
@@ -221,6 +307,60 @@ try {
         error: 'Savro Support is temporarily unavailable. Please try again later.'
     }));
 }
+
+
+// POS checkout is limited server-side to active Business and Pro subscriptions.
+// Stock, invoice, transaction and stock-movement records are committed atomically.
+app.post('/api/pos/sales',auth,async(req,res)=>{
+ const plan=String(req.user.subscriptionPlan||'').trim().toLowerCase();
+ if(req.user.subscriptionStatus!=='active'||!['business','pro'].includes(plan))return res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro plans.'});
+ const b=req.body||{},rawItems=Array.isArray(b.items)?b.items:[];
+ const customerName=String(b.customerName||'Walk-in customer').trim().slice(0,120);
+ const paymentStatus=String(b.paymentStatus||'paid').toLowerCase(),paymentMethod=String(b.paymentMethod||'cash').toLowerCase();
+ const saleId=String(b.saleId||'').trim().slice(0,80);
+ if(!saleId||!rawItems.length||rawItems.length>100||!['paid','pending'].includes(paymentStatus)||!['cash','upi','card','other'].includes(paymentMethod))return res.status(400).json({message:'Add valid products and choose a payment status and payment method.'});
+ const priorInvoices=await listRecords('invoices',req.user.uid,'date');
+ const priorInvoice=priorInvoices.find(i=>i.saleId===saleId);
+ if(priorInvoice){const priorTx=priorInvoice.transactionId?await getRecord('transactions',priorInvoice.transactionId):null;return res.json({invoice:priorInvoice,transaction:priorTx})}
+ const quantities=new Map();
+ for(const line of rawItems){const id=String(line.productId||'').trim(),qty=Number(line.qty);if(!id||!Number.isFinite(qty)||qty<=0||qty>100000)return res.status(400).json({message:'Each product needs a valid positive quantity.'});quantities.set(id,(quantities.get(id)||0)+qty)}
+ const conn=await pool.getConnection();
+ try{
+  await conn.beginTransaction();
+  const ids=[...quantities.keys()];
+  const [rows]=await conn.query('SELECT id,data FROM records WHERE collection_name=? AND user_id=? AND id IN (?) FOR UPDATE',['products',req.user.uid,ids]);
+  const productMap=new Map(rows.map(row=>[row.id,parseJSON(row.data)||{}]));
+  if(productMap.size!==ids.length){await conn.rollback();return res.status(400).json({message:'One or more selected products no longer exist. Refresh the POS screen and try again.'})}
+  const taxRate=Math.max(0,Math.min(100,Number(req.user.settings?.taxFinance?.defaultTaxRate)||0));
+  const invoiceItems=[];let subtotal=0,taxTotal=0;
+  for(const [id,qty] of quantities){
+   const p=productMap.get(id),stock=Number(p.stock)||0;
+   if(stock<qty){await conn.rollback();return res.status(409).json({code:'INSUFFICIENT_STOCK',message:`Not enough stock for ${String(p.name||'this product')}. Available: ${stock}.`})}
+   const price=Number(p.sellPrice)||0,lineSubtotal=price*qty,lineTax=lineSubtotal*taxRate/100;
+   subtotal+=lineSubtotal;taxTotal+=lineTax;
+   invoiceItems.push({productId:id,name:String(p.name||'Product'),sku:String(p.sku||''),barcode:String(p.barcode||''),qty,price,tax:taxRate});
+  }
+  const total=subtotal+taxTotal,date=new Date().toISOString(),invoiceNumber=`POS-${new Date().getFullYear()}-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0,4).toUpperCase()}`;
+  const invoiceId=randomUUID(),transactionId=randomUUID();
+  const invoice={userId:req.user.uid,number:invoiceNumber,date,customer:{name:customerName,phone:String(b.customerPhone||'').trim().slice(0,30)},items:invoiceItems,status:paymentStatus==='paid'?'paid':'sent',subtotal,taxTotal,total,source:'pos',saleId,transactionId,paymentMethod};
+  const transaction={userId:req.user.uid,type:'income',description:`POS sale · ${invoiceItems.length} product${invoiceItems.length===1?'':'s'}`,category:'Sales',amount:total,date,paymentStatus,partyName:customerName,notes:`POS invoice ${invoiceNumber} · ${paymentMethod.toUpperCase()}`,paymentMethod};
+  await conn.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[invoiceId,'invoices',req.user.uid,JSON.stringify(invoice)]);
+  await conn.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[transactionId,'transactions',req.user.uid,JSON.stringify(transaction)]);
+  for(const [id,qty] of quantities){
+   const p=productMap.get(id),previous=Number(p.stock)||0,next=previous-qty;
+   const updated={...p,stock:next};
+   await conn.query('UPDATE records SET data=? WHERE id=? AND collection_name=? AND user_id=?',[JSON.stringify(updated),id,'products',req.user.uid]);
+   const movement={userId:req.user.uid,productId:id,productName:String(p.name||''),sku:String(p.sku||''),type:'adjustment',quantity:qty,change:-qty,previousStock:previous,newStock:next,reason:`POS sale ${invoiceNumber}`,date};
+   await conn.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[randomUUID(),'stock_movements',req.user.uid,JSON.stringify(movement)]);
+  }
+  await conn.commit();
+  res.status(201).json({invoice:{_id:invoiceId,...invoice},transaction:{_id:transactionId,...transaction}});
+ }catch(error){
+  await conn.rollback();
+  console.error('POS checkout failed:',error.message);
+  res.status(500).json({message:'Could not complete this sale. No stock changes were saved; please try again.'});
+ }finally{conn.release()}
+});
 
 app.get('/api/health',async(_req,res)=>{try{await pool.query('SELECT 1');res.json({ok:true,service:'Ledgerly MySQL API'})}catch{res.status(503).json({ok:false,service:'Ledgerly MySQL API',message:'MySQL is unavailable.'})}});
 app.get(/.*/, (req,res,next)=>{if(req.path.startsWith('/api/'))return res.status(404).json({message:'API endpoint not found.'});res.sendFile(path.join(PUBLIC_DIR,'index.html'),e=>{if(e)next(e)})});
