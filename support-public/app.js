@@ -8,21 +8,15 @@
     adminToken: sessionStorage.getItem("savro_support_admin_token") || "",
     tickets: [],
     selectedTicket: null,
-    customerCode: null,
-    customerToken: null,
-    customerSessionToken: localStorage.getItem("savro_support_customer_session") || "",
-    savedCustomerTickets: (() => {
-      try {
-        const saved = JSON.parse(localStorage.getItem("savro_support_saved_tickets") || "[]");
-        return Array.isArray(saved) ? saved.filter(item => item && typeof item.ticketCode === "string" && typeof item.accessToken === "string") : [];
-      } catch { return []; }
-    })(),
-    recoveryEmail: ""
+    customerCode: null
   };
 
   const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[char]));
+
+  localStorage.removeItem("savro_support_customer_session");
+  localStorage.removeItem("savro_support_saved_tickets");
 
   const formatDate = value => {
     if (!value) return "";
@@ -34,8 +28,12 @@
   async function api(url, options = {}) {
     const headers = { ...(options.headers || {}) };
     if (options.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-    if (state.adminToken && !headers.Authorization) {
-      headers.Authorization = `Bearer ${state.adminToken}`;
+    if (!headers.Authorization) {
+      const isAdminApi = url.includes("/api/admin/");
+      const token = isAdminApi
+        ? state.adminToken
+        : (localStorage.getItem("ledgerly_token") || "");
+      if (token) headers.Authorization = `Bearer ${token}`;
     }
 
     let response;
@@ -60,60 +58,25 @@
     return data;
   }
 
-  function persistCustomerTickets() {
-    try { localStorage.setItem("savro_support_saved_tickets", JSON.stringify(state.savedCustomerTickets)); }
-    catch { showToast("This browser could not save support access. Please keep your ticket token safe."); }
-  }
-
-  function saveCustomerTicket(code, token, details = {}) {
-    if (!code || !token) return;
-    const existing = state.savedCustomerTickets.find(item => item.ticketCode === code);
-    const item = { ...(existing || {}), ticketCode: code, accessToken: token, ...details, savedAt: new Date().toISOString() };
-    state.savedCustomerTickets = [item, ...state.savedCustomerTickets.filter(entry => entry.ticketCode !== code)].slice(0, 30);
-    persistCustomerTickets();
-  }
-
-  function renderSavedCustomerTickets() {
+  async function loadAccountTickets() {
     const list = $("#savedTicketList");
     if (!list) return;
-    if (!state.savedCustomerTickets.length) {
-      list.innerHTML = '<p class="muted">No conversations have been saved on this browser yet. After submitting a request, Savro can remember it here.</p>';
+    if (!localStorage.getItem("ledgerly_token")) {
+      list.innerHTML = '<p class="muted">Please sign in to your SAVRO account to view your support conversations.</p>';
       return;
     }
-    list.innerHTML = state.savedCustomerTickets.map((item, index) => `
-      <button type="button" class="ticketrow" data-saved-index="${index}">
-        <strong>${escapeHtml(item.subject || "Support conversation")}</strong>
-        <p>${escapeHtml(item.ticketCode)}</p>
-        <small>Saved on this browser · Open conversation</small>
-      </button>
-    `).join("");
-  }
-
-  async function loadRecoveredCustomerTickets() {
-    const panel = $("#recoveredTicketsPanel");
-    const list = $("#recoveredTicketList");
-    if (!panel || !list || !state.customerSessionToken) return;
-    panel.classList.remove("hidden");
-    list.textContent = "Loading your support requests…";
+    list.textContent = "Loading your support conversations…";
     try {
-      const result = await api("/api/customer/tickets", {
-        headers: { "X-Customer-Session": state.customerSessionToken }
-      });
+      const result = await api("/api/customer/tickets");
       const items = Array.isArray(result.items) ? result.items : [];
       list.innerHTML = items.length ? items.map(item => `
-        <button type="button" class="ticketrow" data-session-ticket="${escapeHtml(item.ticketCode)}">
+        <button type="button" class="ticketrow" data-account-ticket="${escapeHtml(item.ticketCode)}">
           <strong>${escapeHtml(item.subject)}</strong>
           <p>${escapeHtml(item.ticketCode)} · ${escapeHtml(item.status)}</p>
           <small>Updated ${formatDate(item.updatedAt)} · Open conversation</small>
         </button>
-      `).join("") : '<p class="muted">No support requests were found for this email.</p>';
-    } catch (error) {
-      list.textContent = error.message;
-      if (error.message.toLowerCase().includes("expired")) {
-        state.customerSessionToken = "";
-        localStorage.removeItem("savro_support_customer_session");
-      }
-    }
+      `).join("") : '<p class="muted">You have no support conversations yet.</p>';
+    } catch (error) { list.textContent = error.message; }
   }
 
   function showToast(message) {
@@ -135,10 +98,7 @@
     section.classList.remove("hidden");
 
     if (target === "home") loadFaq();
-    if (target === "mytickets") {
-      renderSavedCustomerTickets();
-      if (state.customerSessionToken) loadRecoveredCustomerTickets();
-    }
+    if (target === "mytickets") loadAccountTickets();
     if (target === "admin") initAdmin();
 
     if (updateUrl) {
@@ -159,12 +119,7 @@
 
     const category = event.target.closest("[data-cat]");
     if (category) {
-      const search = $("#faqSearch");
-      if (search) {
-        search.value = category.dataset.cat || "";
-        renderFaq();
-        $("#faqList")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      $("#faqList")?.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
 
@@ -205,10 +160,7 @@
   function renderFaq() {
     const list = $("#faqList");
     if (!list) return;
-    const query = ($("#faqSearch")?.value || "").trim().toLowerCase();
-    const matches = state.faq.filter(item =>
-      `${item.question || ""} ${item.answer || ""} ${item.category || ""}`.toLowerCase().includes(query)
-    );
+    const matches = state.faq;
 
     list.innerHTML = matches.map(item => `
       <article class="faq">
@@ -223,87 +175,26 @@
     if (noResults) noResults.classList.toggle("hidden", matches.length > 0);
   }
 
-  $("#faqSearch")?.addEventListener("input", renderFaq);
 
   $("#ticketForm")?.addEventListener("submit", async event => {
     event.preventDefault();
     const form = event.currentTarget;
     const button = $("button[type='submit'], button:not([type])", form);
     const status = $("#ticketStatus");
+    if (!localStorage.getItem("ledgerly_token")) {
+      if (status) status.textContent = "Please sign in to your SAVRO account before contacting support.";
+      return;
+    }
     if (button) button.disabled = true;
-    if (status) status.textContent = "Sending your request…";
-
+    if (status) status.textContent = "Sending your message…";
     try {
       const payload = Object.fromEntries(new FormData(form));
-      const result = await api("/api/tickets", {
-        method: "POST",
-        body: JSON.stringify(payload)
-      });
-
-      // Remember access on this browser and take the customer straight into the new chat.
-      saveCustomerTicket(result.ticketCode, result.accessToken);
+      const result = await api("/api/tickets", { method: "POST", body: JSON.stringify(payload) });
       form.reset();
-      form.classList.remove("hidden");
-      $("#ticketSuccess")?.classList.add("hidden");
-      await openCustomer(result.ticketCode, result.accessToken);
+      await openCustomer(result.ticketCode);
       showToast("Your support conversation is ready.");
-    } catch (error) {
-      if (status) status.textContent = error.message;
-    } finally {
-      if (button) button.disabled = false;
-    }
-  });
-
-  $("#recoveryRequestForm")?.addEventListener("submit", async event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const button = $("button[type='submit']", form);
-    const status = $("#recoveryRequestStatus");
-    const email = String(new FormData(form).get("email") || "").trim().toLowerCase();
-    if (button) button.disabled = true;
-    if (status) status.textContent = "Requesting a verification code…";
-    try {
-      const result = await api("/api/customer/recovery/request", {
-        method: "POST", body: JSON.stringify({ email })
-      });
-      state.recoveryEmail = email;
-      $("#recoveryVerifyForm")?.classList.remove("hidden");
-      if (status) status.textContent = result.message || "If support requests are associated with that email, a code will be sent.";
-    } catch (error) {
-      if (status) status.textContent = error.message;
-    } finally { if (button) button.disabled = false; }
-  });
-
-  $("#recoveryVerifyForm")?.addEventListener("submit", async event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const button = $("button[type='submit']", form);
-    const status = $("#recoveryVerifyStatus");
-    const code = String(new FormData(form).get("code") || "").trim();
-    if (button) button.disabled = true;
-    if (status) status.textContent = "Verifying your code…";
-    try {
-      const result = await api("/api/customer/recovery/verify", {
-        method: "POST", body: JSON.stringify({ email: state.recoveryEmail, code })
-      });
-      state.customerSessionToken = result.customerSessionToken;
-      localStorage.setItem("savro_support_customer_session", result.customerSessionToken);
-      if (status) status.textContent = "Email verified. Your support requests are now available on this device.";
-      await loadRecoveredCustomerTickets();
-      showToast("Support access restored.");
-    } catch (error) {
-      if (status) status.textContent = error.message;
-    } finally { if (button) button.disabled = false; }
-  });
-
-  $("#customerForgetDevice")?.addEventListener("click", () => {
-    state.customerSessionToken = "";
-    state.savedCustomerTickets = [];
-    localStorage.removeItem("savro_support_customer_session");
-    localStorage.removeItem("savro_support_saved_tickets");
-    $("#recoveredTicketsPanel")?.classList.add("hidden");
-    renderSavedCustomerTickets();
-    showToast("Saved support access removed from this browser.");
+    } catch (error) { if (status) status.textContent = error.message; }
+    finally { if (button) button.disabled = false; }
   });
 
   function initAdmin() {
@@ -396,13 +287,8 @@
   document.addEventListener("click", event => {
     const ticket = event.target.closest("[data-ticket-id]");
     if (ticket) openAdminTicket(ticket.dataset.ticketId);
-    const saved = event.target.closest("[data-saved-index]");
-    if (saved) {
-      const item = state.savedCustomerTickets[Number(saved.dataset.savedIndex)];
-      if (item) openCustomer(item.ticketCode, item.accessToken);
-    }
-    const recovered = event.target.closest("[data-session-ticket]");
-    if (recovered) openCustomer(recovered.dataset.sessionTicket, "", true);
+    const accountTicket = event.target.closest("[data-account-ticket]");
+    if (accountTicket) openCustomer(accountTicket.dataset.accountTicket);
   });
 
   async function openAdminTicket(id) {
@@ -484,26 +370,23 @@
     }
   }
 
-  async function openCustomer(code, token, useSession = false) {
-    state.customerCode = code;
-    state.customerToken = token || "";
-    if (token) saveCustomerTicket(code, token);
-    state.useCustomerSession = Boolean(useSession);
-    showView("track");
+  async function openCustomer(code) {
+    if (!localStorage.getItem("ledgerly_token")) {
+      showToast("Please sign in to your SAVRO account first.");
+      return;
+    }
+    state.customerCode = String(code || "").toUpperCase();
+    showView("track", false);
+    history.replaceState(null, "", `${location.pathname}#track/${encodeURIComponent(state.customerCode)}`);
     await loadCustomerTicket();
   }
 
   async function loadCustomerTicket() {
-    if (!state.customerCode || (!state.customerToken && !(state.customerSessionToken && state.useCustomerSession))) return;
-    if (state.customerRefreshInFlight) return;
+    if (!state.customerCode || !localStorage.getItem("ledgerly_token") || state.customerRefreshInFlight) return;
     state.customerRefreshInFlight = true;
     try {
-      const customerHeaders = state.customerToken
-        ? { "X-Ticket-Access": state.customerToken }
-        : (state.customerSessionToken && state.useCustomerSession ? { "X-Customer-Session": state.customerSessionToken } : {});
-      const result = await api(`/api/tickets/${encodeURIComponent(state.customerCode)}`, { headers: customerHeaders });
+      const result = await api(`/api/tickets/${encodeURIComponent(state.customerCode)}`);
       const ticket = result.ticket;
-      if (state.customerToken) saveCustomerTicket(state.customerCode, state.customerToken, { subject: ticket.subject, status: ticket.status });
       if ($("#trackTitle")) $("#trackTitle").textContent = `${ticket.ticketCode} — ${ticket.subject}`;
       if ($("#trackMeta")) $("#trackMeta").textContent = `Status: ${ticket.status} · Updated ${formatDate(ticket.updatedAt)}`;
       if ($("#trackMessages")) {
@@ -517,18 +400,11 @@
       $("#customerReply")?.classList.toggle("hidden", ticket.status === "resolved");
     } catch (error) {
       if ($("#trackMessages")) $("#trackMessages").textContent = error.message;
-      if (/ticket not found|access token is incorrect|saved access has expired/i.test(error.message)) {
-        state.savedCustomerTickets = state.savedCustomerTickets.filter(item => item.ticketCode !== state.customerCode);
-        persistCustomerTickets();
+      if (/not found in this savro account|sign in|session has expired/i.test(error.message.toLowerCase())) {
         state.customerCode = null;
-        state.customerToken = null;
-        state.useCustomerSession = false;
-        showView("home");
-        showToast("That saved conversation needs access recovery. Open My requests to recover it by email.");
+        showView("mytickets");
       }
-    } finally {
-      state.customerRefreshInFlight = false;
-    }
+    } finally { state.customerRefreshInFlight = false; }
   }
 
   $("#customerReply")?.addEventListener("submit", async event => {
@@ -539,40 +415,28 @@
     const button = $("button[type='submit'], button:not([type])", form);
     if (button) button.disabled = true;
     try {
-      const customerHeaders = state.customerToken
-        ? { "X-Ticket-Access": state.customerToken }
-        : (state.customerSessionToken && state.useCustomerSession ? { "X-Customer-Session": state.customerSessionToken } : {});
       await api(`/api/tickets/${encodeURIComponent(state.customerCode)}/messages`, {
-        method: "POST", headers: customerHeaders,
-        body: JSON.stringify({ message: textarea?.value || "" })
+        method: "POST", body: JSON.stringify({ message: textarea?.value || "" })
       });
       if (textarea) textarea.value = "";
       await loadCustomerTicket();
       if (status) status.textContent = "Reply sent.";
-    } catch (error) {
-      if (status) status.textContent = error.message;
-    } finally {
-      if (button) button.disabled = false;
-    }
+    } catch (error) { if (status) status.textContent = error.message; }
+    finally { if (button) button.disabled = false; }
   });
 
   function handleRoute() {
     const hash = location.hash.replace(/^#/, "");
-    if (["admin", "ticket", "mytickets"].includes(hash)) {
+    if (hash === "admin" || hash === "ticket" || hash === "mytickets") {
       showView(hash, false);
       return;
     }
-    if (hash === "track" || !hash) {
-      const lastConversation = state.savedCustomerTickets[0];
-      if (lastConversation && !state.customerCode) {
-        openCustomer(lastConversation.ticketCode, lastConversation.accessToken);
-        return;
-      }
-      if (hash === "track") {
-        showView("track", false);
-        if (state.customerCode) loadCustomerTicket();
-        return;
-      }
+    const trackMatch = hash.match(/^track\/(SAV-[A-Z0-9]+)$/i);
+    if (trackMatch) {
+      state.customerCode = trackMatch[1].toUpperCase();
+      showView("track", false);
+      loadCustomerTicket();
+      return;
     }
     showView("home", false);
   }

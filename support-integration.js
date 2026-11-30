@@ -46,7 +46,7 @@ function supportConfig() {
   };
 }
 
-export async function initializeSupport() {
+export async function initializeSupport({ authenticateCustomer, mainPool } = {}) {
   if (!db) db = mysql.createPool(supportConfig());
   await db.query(`CREATE TABLE IF NOT EXISTS support_admins(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,name VARCHAR(120) NOT NULL,email VARCHAR(254) UNIQUE NOT NULL,password_hash VARCHAR(255) NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await db.query(`CREATE TABLE IF NOT EXISTS support_tickets(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,ticket_code VARCHAR(24) UNIQUE NOT NULL,customer_name VARCHAR(120) NOT NULL,customer_email VARCHAR(254) NOT NULL,subject VARCHAR(180) NOT NULL,category VARCHAR(80) NOT NULL DEFAULT 'General',status ENUM('open','pending','resolved') NOT NULL DEFAULT 'open',priority ENUM('normal','high') NOT NULL DEFAULT 'normal',access_hash CHAR(64) NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,INDEX(status,updated_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
@@ -56,6 +56,12 @@ export async function initializeSupport() {
   // Existing ticket, message, FAQ and admin records are not modified.
   await db.query(`CREATE TABLE IF NOT EXISTS support_customer_sessions(id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,email VARCHAR(254) NOT NULL,token_hash CHAR(64) NOT NULL UNIQUE,expires_at DATETIME NOT NULL,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,last_used_at DATETIME NULL,INDEX(email,expires_at)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
   await db.query(`CREATE TABLE IF NOT EXISTS support_ticket_recovery_otps(email VARCHAR(254) PRIMARY KEY,otp_hash CHAR(64) NOT NULL,expires_at DATETIME NOT NULL,attempts INT NOT NULL DEFAULT 0,last_sent_at DATETIME NOT NULL,request_ip VARCHAR(64) NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+  // Link every support ticket to its SAVRO customer account. This is additive:
+  // existing messages and ticket codes remain unchanged.
+  try { await db.query('ALTER TABLE support_tickets ADD COLUMN customer_user_id CHAR(36) NULL'); }
+  catch (error) { if (error.code !== 'ER_DUP_FIELDNAME') throw error; }
+  try { await db.query('ALTER TABLE support_tickets ADD INDEX idx_support_customer_user (customer_user_id, updated_at)'); }
+  catch (error) { if (error.code !== 'ER_DUP_KEYNAME') throw error; }
   const email = process.env.SUPPORT_ADMIN_EMAIL.toLowerCase();
   const [admins] = await db.query('SELECT id FROM support_admins WHERE email=?',[email]);
   if (!admins.length) {
@@ -82,6 +88,28 @@ export async function initializeSupport() {
       next();
     } catch { return res.status(401).json({error:'Please sign in again.'}); }
   };
+  let legacyTicketLinkPromise = null;
+  const customerAccountAuth = async (req,res,next) => {
+    try {
+      // Run after the main SAVRO server has completed initDB and started accepting requests.
+      if (mainPool) {
+        if (!legacyTicketLinkPromise) {
+          legacyTicketLinkPromise = (async () => {
+            const [accounts] = await mainPool.query('SELECT id,email FROM users');
+            for (const account of accounts) {
+              await db.query('UPDATE support_tickets SET customer_user_id=? WHERE customer_user_id IS NULL AND LOWER(customer_email)=LOWER(?)',[account.id,account.email]);
+            }
+          })();
+        }
+        await legacyTicketLinkPromise;
+      }
+      return authenticateCustomer(req,res,next);
+    } catch (error) {
+      legacyTicketLinkPromise = null;
+      console.error('Support account linking failed:',error.message);
+      return res.status(503).json({error:'Unable to verify your SAVRO support account. Please try again.'});
+    }
+  };
   const loginAttempts = new Map();
   const recoveryRequestAttempts = new Map();
   const hashSecret = value => crypto.createHash('sha256').update(String(value)).digest('hex');
@@ -101,21 +129,10 @@ export async function initializeSupport() {
   };
   const customerAuth = async (req,res,next) => {
     const code = clean(req.params.code,24).toUpperCase();
-    const token = clean(req.headers['x-ticket-access'],128);
-    const sessionToken = clean(req.headers['x-customer-session'],128);
+    if (!req.user?.uid) return res.status(401).json({error:'Please sign in to your Savro account.'});
     try {
-      let rows = [];
-      if (token) {
-        rows = (await db.query('SELECT * FROM support_tickets WHERE ticket_code=? AND access_hash=?',[code,hashSecret(token)]))[0];
-      } else if (sessionToken) {
-        const [sessions] = await db.query('SELECT email FROM support_customer_sessions WHERE token_hash=? AND expires_at>UTC_TIMESTAMP() LIMIT 1',[hashSecret(sessionToken)]);
-        if (!sessions.length) return res.status(401).json({error:'Your saved access has expired. Please recover access by email.'});
-        rows = (await db.query('SELECT * FROM support_tickets WHERE ticket_code=? AND customer_email=?',[code,sessions[0].email]))[0];
-        await db.query('UPDATE support_customer_sessions SET last_used_at=UTC_TIMESTAMP() WHERE token_hash=?',[hashSecret(sessionToken)]);
-      } else {
-        return res.status(401).json({error:'Ticket access is required.'});
-      }
-      if (!rows.length) return res.status(404).json({error:'Ticket not found or access is incorrect.'});
+      const [rows] = await db.query('SELECT * FROM support_tickets WHERE ticket_code=? AND customer_user_id=? LIMIT 1',[code,req.user.uid]);
+      if (!rows.length) return res.status(404).json({error:'Support conversation not found in this Savro account.'});
       req.supportTicket = rows[0];
       next();
     } catch (error) {
@@ -182,19 +199,28 @@ export async function initializeSupport() {
       return res.json({message:'Email verified. Your support requests are ready.',customerSessionToken:sessionToken,expiresInDays:30,tickets});
     }catch(error){console.error('Support recovery verification failed:',error.message);return res.status(500).json({error:'Unable to verify the recovery code.'});}
   });
-  router.get('/customer/tickets',customerSessionAuth,async(req,res)=>{
-    try{const [items]=await db.query('SELECT ticket_code AS ticketCode,subject,status,category,created_at AS createdAt,updated_at AS updatedAt FROM support_tickets WHERE customer_email=? ORDER BY updated_at DESC',[req.customerSession.email]);res.json({items});}
-    catch(error){console.error('Support customer ticket list failed:',error.message);res.status(500).json({error:'Unable to load your support requests.'});}
+  router.get('/customer/tickets',customerAccountAuth,async(req,res)=>{
+    try {
+      const [items]=await db.query('SELECT ticket_code AS ticketCode,subject,status,category,created_at AS createdAt,updated_at AS updatedAt FROM support_tickets WHERE customer_user_id=? ORDER BY updated_at DESC',[req.user.uid]);
+      res.json({items});
+    } catch(error) { console.error('Support customer ticket list failed:',error.message); res.status(500).json({error:'Unable to load your support requests.'}); }
   });
-  router.post('/tickets',async(req,res)=>{
-    const body=req.body||{},name=clean(body.name,120),email=clean(body.email,254).toLowerCase(),subject=clean(body.subject,180),category=clean(body.category||'General',80),message=clean(body.message,5000);
-    if(name.length<2||!validEmail(email)||subject.length<4||message.length<10)return res.status(400).json({error:'Enter your name, valid email, subject and a message of at least 10 characters.'});
-    const code='SAV-'+crypto.randomBytes(4).toString('hex').toUpperCase(),access=crypto.randomBytes(32).toString('hex'),hash=crypto.createHash('sha256').update(access).digest('hex'),conn=await db.getConnection();
-    try{await conn.beginTransaction();const [result]=await conn.query('INSERT INTO support_tickets(ticket_code,customer_name,customer_email,subject,category,access_hash) VALUES(?,?,?,?,?,?)',[code,name,email,subject,category,hash]);await conn.query('INSERT INTO support_messages(ticket_id,sender_type,sender_name,body) VALUES(?,?,?,?)',[result.insertId,'customer',name,message]);await conn.commit();res.status(201).json({ticketCode:code,accessToken:access,message:'Your request was received. Save your ticket code and private access token.'})}
-    catch(error){await conn.rollback();console.error('Support ticket create failed:',error.message);res.status(500).json({error:'Could not create ticket.'})}finally{conn.release()}
+  router.post('/tickets',customerAccountAuth,async(req,res)=>{
+    const body=req.body||{},name=clean(req.user.name||req.user.businessName||'Savro Customer',120),email=clean(req.user.email,254).toLowerCase(),subject=clean(body.subject,180),category=clean(body.category||'General',80),message=clean(body.message,5000);
+    if(!validEmail(email)||subject.length<4||message.length<2)return res.status(400).json({error:'Enter a subject and a message of at least 2 characters.'});
+    const code='SAV-'+crypto.randomBytes(4).toString('hex').toUpperCase(),conn=await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [result]=await conn.query('INSERT INTO support_tickets(ticket_code,customer_name,customer_email,customer_user_id,subject,category,access_hash) VALUES(?,?,?,?,?,?,?)',[code,name,email,req.user.uid,subject,category,hashSecret(crypto.randomBytes(32).toString('hex'))]);
+      await conn.query('INSERT INTO support_messages(ticket_id,sender_type,sender_name,body) VALUES(?,?,?,?)',[result.insertId,'customer',name,message]);
+      await conn.commit();
+      res.status(201).json({ticketCode:code,message:'Your support conversation is ready.'});
+    } catch(error) {
+      await conn.rollback(); console.error('Support ticket create failed:',error.message); res.status(500).json({error:'Could not create ticket.'});
+    } finally { conn.release(); }
   });
-  router.get('/tickets/:code',customerAuth,async(req,res)=>{try{const [messages]=await db.query('SELECT sender_type,sender_name,body,created_at FROM support_messages WHERE ticket_id=? ORDER BY id',[req.supportTicket.id]);const t=req.supportTicket;res.json({ticket:{ticketCode:t.ticket_code,subject:t.subject,status:t.status,category:t.category,createdAt:t.created_at,updatedAt:t.updated_at},messages})}catch{res.status(500).json({error:'Unable to load ticket.'})}});
-  router.post('/tickets/:code/messages',customerAuth,async(req,res)=>{const body=clean(req.body?.message,5000);if(body.length<2)return res.status(400).json({error:'Enter a message.'});if(req.supportTicket.status==='resolved')return res.status(409).json({error:'Ticket resolved. Please open a new request.'});try{await db.query('INSERT INTO support_messages(ticket_id,sender_type,sender_name,body) VALUES(?,?,?,?)',[req.supportTicket.id,'customer',req.supportTicket.customer_name,body]);await db.query("UPDATE support_tickets SET status='open' WHERE id=?",[req.supportTicket.id]);res.status(201).json({message:'Reply sent.'})}catch{res.status(500).json({error:'Unable to send reply.'})}});
+  router.get('/tickets/:code',customerAccountAuth,customerAuth,async(req,res)=>{try{const [messages]=await db.query('SELECT sender_type,sender_name,body,created_at FROM support_messages WHERE ticket_id=? ORDER BY id',[req.supportTicket.id]);const t=req.supportTicket;res.json({ticket:{ticketCode:t.ticket_code,subject:t.subject,status:t.status,category:t.category,createdAt:t.created_at,updatedAt:t.updated_at},messages})}catch{res.status(500).json({error:'Unable to load ticket.'})}});
+  router.post('/tickets/:code/messages',customerAccountAuth,customerAuth,async(req,res)=>{const body=clean(req.body?.message,5000);if(body.length<2)return res.status(400).json({error:'Enter a message.'});if(req.supportTicket.status==='resolved')return res.status(409).json({error:'Ticket resolved. Please open a new request.'});try{await db.query('INSERT INTO support_messages(ticket_id,sender_type,sender_name,body) VALUES(?,?,?,?)',[req.supportTicket.id,'customer',req.supportTicket.customer_name,body]);await db.query("UPDATE support_tickets SET status='open' WHERE id=?",[req.supportTicket.id]);res.status(201).json({message:'Reply sent.'})}catch{res.status(500).json({error:'Unable to send reply.'})}});
   router.post('/admin/login',async(req,res)=>{
     const ip=req.ip||req.socket.remoteAddress||'unknown',now=Date.now(),entry=loginAttempts.get(ip)||{count:0,until:now+900000};
     if(now>entry.until){entry.count=0;entry.until=now+900000}
