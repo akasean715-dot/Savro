@@ -2,7 +2,7 @@ const state={token:localStorage.getItem('ledgerly_token'),user:null,page:'dashbo
 let posCameraStream=null,posCameraFrame=0,posLastCameraCode='',posLastCameraAt=0;
 let posScanAudio=null;
 function unlockPosScanAudio(){try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;posScanAudio=posScanAudio||new C();if(posScanAudio.state==='suspended')posScanAudio.resume().catch(()=>{});}catch{}}
-function playPosScanSound(){try{unlockPosScanAudio();if(!posScanAudio)return;const now=posScanAudio.currentTime;[880,1175].forEach((hz,i)=>{const osc=posScanAudio.createOscillator(),gain=posScanAudio.createGain(),start=now+i*.105;osc.type='sine';osc.frequency.value=hz;gain.gain.setValueAtTime(.0001,start);gain.gain.exponentialRampToValueAtTime(.16,start+.012);gain.gain.exponentialRampToValueAtTime(.0001,start+.085);osc.connect(gain);gain.connect(posScanAudio.destination);osc.start(start);osc.stop(start+.09)});}catch{}}
+function playPosScanSound(){try{unlockPosScanAudio();if(!posScanAudio)return;const now=posScanAudio.currentTime,osc=posScanAudio.createOscillator(),gain=posScanAudio.createGain();osc.type='sine';osc.frequency.value=880;gain.gain.setValueAtTime(.32,now);gain.gain.exponentialRampToValueAtTime(.001,now+.22);osc.connect(gain);gain.connect(posScanAudio.destination);osc.start(now);osc.stop(now+.23);}catch{}}
 document.addEventListener('pointerdown',unlockPosScanAudio,{passive:true});document.addEventListener('keydown',unlockPosScanAudio);
 let posScannerSessionId=localStorage.getItem('savro_pos_scanner_session')||null,posScannerPollTimer=null,posScannerHeartbeatTimer=null,posScannerBusy=false;
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
