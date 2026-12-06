@@ -375,6 +375,52 @@ app.post('/api/pos/sales',auth,async(req,res)=>{
  }finally{conn.release()}
 });
 
+
+// Secure phone scanner pairing for Business and Pro POS users.
+function requirePosPlan(req,res,next){
+ const plan=String(req.user.subscriptionPlan||'').trim().toLowerCase();
+ if(req.user.subscriptionStatus!=='active'||!['business','pro'].includes(plan))return res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro plans.'});
+ next();
+}
+app.post('/api/pos/scanner/sessions',auth,requirePosPlan,async(req,res)=>{
+ try{
+  const id=randomUUID(),now=new Date().toISOString();
+  await addRecord('scanner_sessions',req.user.uid,{userId:req.user.uid,sessionId:id,active:true,createdAt:now,lastSeenAt:now});
+  res.status(201).json({sessionId:id});
+ }catch(e){console.error('Scanner session create failed:',e.message);res.status(500).json({message:'Could not create scanner pairing.'})}
+});
+app.get('/api/pos/scanner/sessions/:id',auth,requirePosPlan,async(req,res)=>{
+ const session=await getRecord('scanner_sessions',req.params.id);
+ if(!session||session.userId!==req.user.uid||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ res.json({sessionId:session.sessionId,active:session.active,lastSeenAt:session.lastSeenAt});
+});
+app.post('/api/pos/scanner/sessions/:id/scans',auth,requirePosPlan,async(req,res)=>{
+ const session=await getRecord('scanner_sessions',req.params.id);
+ if(!session||session.userId!==req.user.uid||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ const barcode=String(req.body?.barcode||'').trim().slice(0,128);
+ if(!barcode)return res.status(400).json({message:'Barcode is required.'});
+ const scan=await addRecord('mobile_scans',req.user.uid,{userId:req.user.uid,sessionId:session.sessionId,barcode,status:'pending',createdAt:new Date().toISOString()});
+ await updateRecord('scanner_sessions',session._id,req.user.uid,{lastSeenAt:new Date().toISOString()});
+ res.status(201).json({scanId:scan._id});
+});
+app.get('/api/pos/scanner/sessions/:id/scans',auth,requirePosPlan,async(req,res)=>{
+ const session=await getRecord('scanner_sessions',req.params.id);
+ if(!session||session.userId!==req.user.uid||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ const scans=(await listRecords('mobile_scans',req.user.uid,'createdAt',false)).filter(x=>x.sessionId===session.sessionId&&x.status==='pending').slice(0,30);
+ res.json(scans);
+});
+app.patch('/api/pos/scanner/scans/:scanId',auth,requirePosPlan,async(req,res)=>{
+ const scan=await getRecord('mobile_scans',req.params.scanId);
+ if(!scan||scan.userId!==req.user.uid)return res.status(404).json({message:'Scan not found.'});
+ const updated=await updateRecord('mobile_scans',req.params.scanId,req.user.uid,{status:'processed',processedAt:new Date().toISOString()});
+ res.json(updated);
+});
+app.delete('/api/pos/scanner/sessions/:id',auth,requirePosPlan,async(req,res)=>{
+ const session=await getRecord('scanner_sessions',req.params.id);
+ if(session&&session.userId===req.user.uid)await updateRecord('scanner_sessions',req.params.id,req.user.uid,{active:false,endedAt:new Date().toISOString()});
+ res.sendStatus(204);
+});
+
 app.get('/api/health',async(_req,res)=>{try{await pool.query('SELECT 1');res.json({ok:true,service:'Ledgerly MySQL API'})}catch{res.status(503).json({ok:false,service:'Ledgerly MySQL API',message:'MySQL is unavailable.'})}});
 app.get(/.*/, (req,res,next)=>{if(req.path.startsWith('/api/'))return res.status(404).json({message:'API endpoint not found.'});res.sendFile(path.join(PUBLIC_DIR,'index.html'),e=>{if(e)next(e)})});
 app.use((err,req,res,next)=>{if(res.headersSent)return next(err);console.error('Request failed:',err.message);const s=Number(err.status||err.statusCode);res.status(s>=400&&s<600?s:500).json({message:s>=400&&s<500?err.message:'An unexpected server error occurred.'})});

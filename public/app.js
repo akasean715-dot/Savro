@@ -298,6 +298,44 @@ window.openProduct=(barcode='')=>{openModal(`<h3>Add product</h3><p>Track stock,
 window.deleteProduct=async id=>{if(!confirm('Delete this product?'))return;try{await api('/api/products/'+encodeURIComponent(id),{method:'DELETE'});toast('Product deleted');await renderInventory()}catch(err){toast(err.message||'Could not delete product',true)}}
 
 function hasPosAccess(){return state.user?.subscriptionStatus==='active'&&['business','pro'].includes(String(state.user.subscriptionPlan||'').toLowerCase())}
+
+let posScannerSessionId=localStorage.getItem('savroPosScannerSessionId')||'',posScannerPoll=null,posScannerBusy=false;
+window.createMobileScannerPairing=async()=>{
+ try{
+  const data=await api('/api/pos/scanner/sessions',{method:'POST',body:JSON.stringify({})});
+  posScannerSessionId=data.sessionId;localStorage.setItem('savroPosScannerSessionId',posScannerSessionId);
+  const link=`${location.origin}/app/mobile-scanner.html?session=${encodeURIComponent(posScannerSessionId)}`;
+  openModal(`<div class="pos-pair-modal"><span class="eyebrow">WIRELESS BARCODE SCANNER</span><h3>Pair your phone</h3><p>Open your phone camera and scan this QR code. Sign in with the same SAVRO Business account, then start scanning.</p><div id="posPairQr" class="pos-pair-qr"></div><input id="posPairLink" readonly value="${esc(link)}"><button class="secondary-btn" type="button" onclick="navigator.clipboard.writeText(document.getElementById('posPairLink').value).then(()=>toast('Pairing link copied.'))">Copy pairing link</button><p class="pos-pair-status" id="posPairLiveStatus">Waiting for phone…</p><button class="action-link danger-text" type="button" onclick="disconnectPosScanner()">Disconnect phone</button></div>`);
+  if(window.QRCode)new QRCode(document.getElementById('posPairQr'),{text:link,width:220,height:220});
+  startPosScannerPolling();
+ }catch(e){toast(e.message,true)}
+};
+window.disconnectPosScanner=async()=>{
+ if(posScannerPoll){clearInterval(posScannerPoll);posScannerPoll=null}
+ if(posScannerSessionId){try{await api(`/api/pos/scanner/sessions/${encodeURIComponent(posScannerSessionId)}`,{method:'DELETE'})}catch{}}
+ localStorage.removeItem('savroPosScannerSessionId');posScannerSessionId='';
+ if(document.getElementById('posPairLiveStatus'))document.getElementById('posPairLiveStatus').textContent='Phone disconnected.';
+ toast('Phone scanner disconnected.');
+};
+function startPosScannerPolling(){
+ if(posScannerPoll)clearInterval(posScannerPoll);
+ if(!posScannerSessionId)return;
+ posScannerPoll=setInterval(async()=>{
+  if(state.page!=='pos'||posScannerBusy)return;
+  posScannerBusy=true;
+  try{
+   const scans=await api(`/api/pos/scanner/sessions/${encodeURIComponent(posScannerSessionId)}/scans`);
+   for(const scan of scans||[]){
+    addPosByBarcode(scan.barcode);
+    await api(`/api/pos/scanner/scans/${encodeURIComponent(scan._id)}`,{method:'PATCH',body:JSON.stringify({})});
+   }
+   const status=document.getElementById('posPairLiveStatus');
+   if(status&&scans?.length)status.textContent=`Phone connected · ${scans.length} barcode(s) received`;
+  }catch(e){
+   if(/pairing is no longer active/i.test(e.message)){clearInterval(posScannerPoll);posScannerPoll=null;localStorage.removeItem('savroPosScannerSessionId');posScannerSessionId='';}
+  }finally{posScannerBusy=false}
+ },1200);
+}
 async function renderPos(){
  if(!hasPosAccess()){
   $('#page').innerHTML=layoutHead('POINT OF SALE','POS Billing','Fast barcode checkout for departmental stores and retail counters.')+`<section class="panel pos-upgrade-panel"><div class="pos-lock">▣</div><span class="eyebrow">BUSINESS & PRO FEATURE</span><h3>Make checkout faster with barcode billing</h3><p>Scan products with a USB/Bluetooth scanner or your phone camera. Build bills, collect payments and update stock automatically.</p><button class="primary-btn" onclick="go('subscriptions')">Explore Business & Pro plans →</button></section>`;return;
@@ -305,7 +343,7 @@ async function renderPos(){
  const [products,settings]=await Promise.all([api('/api/products'),api('/api/settings')]);
  state.posProducts=Array.isArray(products)?products:[];
  state.posTaxRate=Math.max(0,Math.min(100,Number(settings?.settings?.taxFinance?.defaultTaxRate)||0));
- $('#page').innerHTML=layoutHead('POINT OF SALE','Quick checkout','Scan a barcode or search for a product. Stock updates only after the sale is completed.',`<button class="secondary-btn" type="button" onclick="openPosCamera()">▣ Scan with camera</button>`)+
+ $('#page').innerHTML=layoutHead('POINT OF SALE','Quick checkout','Scan a barcode or search for a product. Stock updates only after the sale is completed.',`<div class="pos-header-actions"><button class="secondary-btn" type="button" onclick="createMobileScannerPairing()">▦ Pair phone scanner</button><a class="secondary-btn" href="/app/mobile-pos.html" target="_blank" rel="noopener">Mobile billing counter ↗</a><button class="secondary-btn" type="button" onclick="openPosCamera()">▣ Scan with camera</button></div>`)+
  `<div class="pos-shell"><section class="panel pos-products-panel">
  <div class="pos-scan-row"><div class="pos-scan-input"><span>▦</span><input id="posBarcodeInput" autocomplete="off" placeholder="Scan barcode here, then press Enter" aria-label="Barcode scanner input"></div><button class="primary-btn" type="button" onclick="focusPosScanner()">Focus scanner</button></div>
  <div class="pos-camera-hint">USB/Bluetooth scanners work like a keyboard. Keep this field focused while scanning.</div>
@@ -315,7 +353,7 @@ async function renderPos(){
  <div id="posCartRows" class="pos-cart-rows"></div><div class="pos-cart-fields"><label>Customer name (optional)<input id="posCustomerName" maxlength="120" placeholder="Walk-in customer"></label><label>Phone (optional)<input id="posCustomerPhone" maxlength="30" placeholder="Customer phone"></label><label>Payment method<select id="posPaymentMethod"><option value="cash">Cash</option><option value="upi">UPI</option><option value="card">Card</option><option value="other">Other</option></select></label><label>Payment status<select id="posPaymentStatus"><option value="paid">Paid now</option><option value="pending">Pay later / credit</option></select></label></div>
  <div id="posCartTotals" class="pos-cart-totals"></div><button id="posCheckoutBtn" class="primary-btn wide pos-checkout" type="button" onclick="completePosSale()">Complete sale & update stock</button><small class="pos-safe-note">Stock is deducted only after SAVRO confirms the sale.</small></section></div>`;
  const scan=$('#posBarcodeInput');scan.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const code=scan.value.trim();scan.value='';if(code)addPosByBarcode(code)}});
- $('#posProductSearch').addEventListener('input',e=>{$('#posProductGrid').innerHTML=posProductCards(state.posProducts,e.target.value)});renderPosCart();scan.focus();
+ $('#posProductSearch').addEventListener('input',e=>{$('#posProductGrid').innerHTML=posProductCards(state.posProducts,e.target.value)});renderPosCart();scan.focus();if(posScannerSessionId)startPosScannerPolling();
 }
 function posProductCards(products,query=''){
  const q=String(query||'').trim().toLowerCase(),filtered=(products||[]).filter(p=>!q||[p.name,p.sku,p.barcode,p.category].some(v=>String(v||'').toLowerCase().includes(q))).slice(0,60);
