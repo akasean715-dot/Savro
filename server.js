@@ -35,7 +35,7 @@ const isPaidRecord=x=>['paid','complete','completed','received'].includes(String
 const recordType=x=>String(x.type??x.kind??'').trim().toLowerCase();
 function userShape(row){const p=parseJSON(row.profile)||{};const trialEnd=p.trialEndsAt?new Date(p.trialEndsAt):null;const trialExpired=p.subscriptionStatus==='trial'&&trialEnd&&Number.isFinite(trialEnd.getTime())&&trialEnd.getTime()<=Date.now();return {_id:row.id,uid:row.id,email:row.email,role:row.role,...p,trialExpired:Boolean(trialExpired),trialDaysRemaining:p.subscriptionStatus==='trial'&&trialEnd&&!trialExpired?Math.max(0,Math.ceil((trialEnd.getTime()-Date.now())/86400000)):0,createdAt:dateISO(row.created_at),updatedAt:dateISO(row.updated_at)}}
 async function getUser(id){const [r]=await pool.query('SELECT * FROM users WHERE id=?',[id]);return r.length?userShape(r[0]):null}
-async function getRecord(collection,id){const [r]=await pool.query('SELECT * FROM records WHERE collection_name=? AND id=?',[collection,id]);if(!r.length)return null;return {_id:r[0].id,...parseJSON(r[0].data),createdAt:dateISO(r[0].created_at),updatedAt:dateISO(r[0].updated_at)}}
+async function getRecord(collection,id){const [r]=await pool.query('SELECT * FROM records WHERE collection_name=? AND id=?',[collection,id]);if(!r.length)return null;return {_id:r[0].id,...parseJSON(r[0].data),userId:r[0].user_id,createdAt:dateISO(r[0].created_at),updatedAt:dateISO(r[0].updated_at)}}
 async function listRecords(collection,userId=null,order='createdAt',desc=true){let q='SELECT * FROM records WHERE collection_name=?',args=[collection];if(userId){q+=' AND user_id=?';args.push(userId)}q+=` ORDER BY ${order==='date' ? "JSON_UNQUOTE(JSON_EXTRACT(data, '$.date'))" : order==='name' ? "JSON_UNQUOTE(JSON_EXTRACT(data, '$.name'))" : 'created_at'} ${desc?'DESC':'ASC'}`;const [rows]=await pool.query(q,args);return rows.map(r=>({_id:r.id,...parseJSON(r.data),createdAt:dateISO(r.created_at),updatedAt:dateISO(r.updated_at)}))}
 async function addRecord(collection,userId,data){const id=randomUUID();await pool.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[id,collection,userId,JSON.stringify(data)]);return getRecord(collection,id)}
 async function updateRecord(collection,id,userId,data){const old=await getRecord(collection,id);if(!old|| (userId&&old.userId!==userId))return null;const next={...old,...data};delete next._id;delete next.createdAt;delete next.updatedAt;await pool.query('UPDATE records SET data=? WHERE id=? AND collection_name=?',[JSON.stringify(next),id,collection]);return getRecord(collection,id)}
@@ -337,9 +337,10 @@ app.post('/api/pos/scanner/sessions',auth,async(req,res)=>{
  const id=randomUUID().replace(/-/g,'');
  const now=new Date().toISOString();
  const session=await addRecord('scanner_sessions',req.user.uid,{userId:req.user.uid,active:true,connected:false,createdAt:now,pcLastSeenAt:now});
- res.status(201).json({sessionId:id,session:session._id,active:true,connected:false,createdAt:now});
- // The public session id is deliberately independent of the internal record id.
+ // Persist the public pairing id before returning it, so the phone cannot
+ // race the first session lookup and receive a temporary 404.
  await updateRecord('scanner_sessions',session._id,req.user.uid,{sessionId:id});
+ res.status(201).json({sessionId:id,session:session._id,active:true,connected:false,createdAt:now});
 });
 app.get('/api/pos/scanner/sessions/:id',auth,async(req,res)=>{
  if(!requirePosPlan(req,res))return;
@@ -369,7 +370,7 @@ app.post('/api/pos/scanner/sessions/:id/scans',auth,async(req,res)=>{
  const barcode=String(req.body?.barcode||'').trim().slice(0,128);
  if(!barcode)return res.status(400).json({message:'Barcode is required.'});
  await updateRecord('scanner_sessions',session._id,req.user.uid,{connected:true,phoneLastSeenAt:new Date().toISOString()});
- const scan=await addRecord('mobile_scans',req.user.uid,{sessionId:req.params.id,barcode,status:'pending',createdAt:new Date().toISOString()});
+ const scan=await addRecord('mobile_scans',req.user.uid,{userId:req.user.uid,sessionId:req.params.id,barcode,status:'pending',createdAt:new Date().toISOString()});
  res.status(201).json({ok:true,scanId:scan._id});
 });
 app.get('/api/pos/scanner/sessions/:id/scans',auth,async(req,res)=>{
@@ -383,9 +384,16 @@ app.patch('/api/pos/scanner/scans/:scanId',auth,async(req,res)=>{
  if(!requirePosPlan(req,res))return;
  const status=String(req.body?.status||'');
  if(!['processed','error'].includes(status))return res.status(400).json({message:'Invalid scan status.'});
- const scan=await getRecord('mobile_scans',req.params.scanId);
- if(!scan||scan.userId!==req.user.uid)return res.status(404).json({message:'Scan not found.'});
- const updated=await updateRecord('mobile_scans',req.params.scanId,req.user.uid,{status,processedAt:new Date().toISOString(),error:status==='error'?String(req.body?.error||'Could not add barcode').slice(0,300):null});
+ // Verify ownership from the SQL owner column. Older scan queue rows did not
+ // store userId inside their JSON payload, so checking scan.userId caused every
+ // acknowledgement to return 404 and the PC kept processing the same scan.
+ const [ownedScan]=await pool.query(
+  'SELECT id FROM records WHERE collection_name=? AND id=? AND user_id=? LIMIT 1',
+  ['mobile_scans',req.params.scanId,req.user.uid]
+ );
+ if(!ownedScan.length)return res.status(404).json({message:'Scan not found.'});
+ const updated=await updateRecord('mobile_scans',req.params.scanId,req.user.uid,{userId:req.user.uid,status,processedAt:new Date().toISOString(),error:status==='error'?String(req.body?.error||'Could not add barcode').slice(0,300):null});
+ if(!updated)return res.status(404).json({message:'Scan not found.'});
  res.json(updated);
 });
 app.post('/api/pos/scanner/sessions/:id/disconnect',auth,async(req,res)=>{
