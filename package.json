@@ -7,7 +7,7 @@
     "dev": "node --watch server.js",
     "start": "node server.js",
     "seed-admin": "node scripts/seed-admin.js",
-    "check": "node --check server.js && node --check public/app.js && node --check public/admin.js && node --check scripts/seed-admin.js"
+    "check": "node --check server.js && node --check public/app.js && node --check public/app/mobile-pos.js && node --check public/app/mobile-scanner.js && node --check public/admin.js && node --check scripts/seed-admin.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

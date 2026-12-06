@@ -111,7 +111,7 @@ app.patch('/api/products/:id',auth,async(req,res)=>{const allowed=['name','sku',
 app.delete('/api/products/:id',auth,async(req,res)=>{await pool.query('DELETE FROM records WHERE id=? AND collection_name=? AND user_id=?',[req.params.id,'products',req.user.uid]);res.sendStatus(204)});
 app.get('/api/stock-movements',auth,async(req,res)=>{const rows=await listRecords('stock_movements',req.user.uid,'createdAt',true);res.json(rows)});
 app.post('/api/products/:id/stock-movements',auth,async(req,res)=>{const b=req.body||{},type=String(b.type||'');if(!['stock_in','adjustment'].includes(type))return res.status(400).json({message:'Choose stock in or adjustment.'});const qty=Number(b.quantity);if(!Number.isFinite(qty)||qty<=0)return res.status(400).json({message:'Quantity must be greater than zero.'});if(typeof b.reason!=='string'||!b.reason.trim())return res.status(400).json({message:'A reason is required.'});const conn=await pool.getConnection();try{await conn.beginTransaction();const [rows]=await conn.query('SELECT id,user_id,data FROM records WHERE id=? AND collection_name=? AND user_id=? FOR UPDATE',[req.params.id,'products',req.user.uid]);if(!rows.length){await conn.rollback();return res.status(404).json({message:'Product not found.'})}const product={_id:rows[0].id,...parseJSON(rows[0].data)};const previous=Number(product.stock)||0;const delta=type==='stock_in'?qty:Number(b.direction)==='-1'?-qty:qty;const next=previous+delta;if(next<0){await conn.rollback();return res.status(400).json({message:'Stock cannot become negative.'})}const data={...parseJSON(rows[0].data),stock:next};await conn.query('UPDATE records SET data=? WHERE id=? AND collection_name=? AND user_id=?',[JSON.stringify(data),req.params.id,'products',req.user.uid]);const movement={userId:req.user.uid,productId:req.params.id,productName:product.name||'',sku:product.sku||'',type,quantity:Math.abs(delta),change:delta,previousStock:previous,newStock:next,reason:b.reason.trim().slice(0,500),date:new Date().toISOString()};const movementId=randomUUID();await conn.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[movementId,'stock_movements',req.user.uid,JSON.stringify(movement)]);await conn.commit();res.status(201).json({_id:movementId,...movement})}catch(e){await conn.rollback();console.error('Stock movement failed:',e.message);res.status(500).json({message:'Could not update stock. Please try again.'})}finally{conn.release()}});
-app.get('/api/reports',auth,async(req,res)=>{const tx=await listRecords('transactions',req.user.uid,'date'),income=tx.filter(x=>recordType(x)==='income'&&isPaidRecord(x)).reduce((a,x)=>a+Number(x.amount||0),0),expenses=tx.filter(x=>recordType(x)==='expense'&&isPaidRecord(x)).reduce((a,x)=>a+Number(x.amount||0),0),byCategory={};for(const x of tx)if(recordType(x)==='expense'&&isPaidRecord(x))byCategory[x.category||'Other']=(byCategory[x.category||'Other']||0)+Number(x.amount||0);res.json({income,expenses,profit:income-expenses,byCategory,transactionCount:tx.length})});
+app.get('/api/reports',auth,async(req,res)=>{const [tx,invoices]=await Promise.all([listRecords('transactions',req.user.uid,'date'),listRecords('invoices',req.user.uid,'date')]);const paid=tx.filter(x=>recordType(x)==='income'&&isPaidRecord(x)),expensesRows=tx.filter(x=>recordType(x)==='expense'&&isPaidRecord(x)),income=paid.reduce((a,x)=>a+Number(x.amount||0),0),expenses=expensesRows.reduce((a,x)=>a+Number(x.amount||0),0),byCategory={},byPaymentMethod={},monthly={};for(const x of expensesRows)byCategory[x.category||'Other']=(byCategory[x.category||'Other']||0)+Number(x.amount||0);for(const x of paid){const method=String(x.paymentMethod||'other').toUpperCase();byPaymentMethod[method]=(byPaymentMethod[method]||0)+Number(x.amount||0);const d=recordDate(x.date||x.createdAt);if(d){const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;monthly[key]??={month:key,income:0,expenses:0};monthly[key].income+=Number(x.amount||0)}}for(const x of expensesRows){const d=recordDate(x.date||x.createdAt);if(d){const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;monthly[key]??={month:key,income:0,expenses:0};monthly[key].expenses+=Number(x.amount||0)}}const posInvoices=invoices.filter(i=>i.source==='pos'),posSales=posInvoices.length,posRevenue=posInvoices.filter(i=>i.status==='paid').reduce((a,i)=>a+Number(i.total||0),0),pendingPos=posInvoices.filter(i=>i.status!=='paid').reduce((a,i)=>a+Number(i.total||0),0);res.json({income,expenses,profit:income-expenses,byCategory,transactionCount:tx.length,posSales,posRevenue,pendingPos,byPaymentMethod,monthly:Object.values(monthly).sort((a,b)=>a.month.localeCompare(b.month)).slice(-12),invoiceCount:invoices.length})});
 app.get('/api/plans',async(_req,res)=>res.json((await listPlans()).filter(p=>p.active)));
 app.post('/api/subscriptions/select',auth,async(req,res)=>{try{const plan=await getPlan(String(req.body?.planId||''));if(!plan||!plan.active)return res.status(404).json({message:'Plan not found.'});if(req.user.role==='admin')return res.status(400).json({message:'Admin accounts do not need a customer subscription.'});await updateUserProfile(req.user.uid,{subscriptionPlan:plan.name,selectedPlanId:plan._id,subscriptionStatus:'pending_payment',razorpaySubscriptionId:null,subscriptionEndsAt:null});res.json({user:safeUser(await getUser(req.user.uid)),message:'Plan selected. Paid access remains locked until payment is verified.'})}catch(e){console.error('Plan selection failed:',e.message);res.status(500).json({message:'Could not save your plan selection.'})}});
 
@@ -322,6 +322,79 @@ try {
 }
 
 
+// POS scanner pairing and scan queue. Sessions are stored per SAVRO account in MySQL,
+// so the phone never depends on the old Firebase scanner collections.
+function requirePosPlan(req,res){
+ const plan=String(req.user.subscriptionPlan||'').trim().toLowerCase();
+ if(req.user.subscriptionStatus!=='active'||!['business','pro'].includes(plan)){
+  res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro plans.'});
+  return false;
+ }
+ return true;
+}
+app.post('/api/pos/scanner/sessions',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const id=randomUUID().replace(/-/g,'');
+ const now=new Date().toISOString();
+ const session=await addRecord('scanner_sessions',req.user.uid,{userId:req.user.uid,active:true,connected:false,createdAt:now,pcLastSeenAt:now});
+ res.status(201).json({sessionId:id,session:session._id,active:true,connected:false,createdAt:now});
+ // The public session id is deliberately independent of the internal record id.
+ await updateRecord('scanner_sessions',session._id,req.user.uid,{sessionId:id});
+});
+app.get('/api/pos/scanner/sessions/:id',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const rows=await listRecords('scanner_sessions',req.user.uid);
+ const session=rows.find(x=>x.sessionId===req.params.id);
+ if(!session||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ res.json({sessionId:session.sessionId,active:!!session.active,connected:!!session.connected,pcLastSeenAt:session.pcLastSeenAt||null,phoneLastSeenAt:session.phoneLastSeenAt||null});
+});
+app.post('/api/pos/scanner/sessions/:id/heartbeat',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const rows=await listRecords('scanner_sessions',req.user.uid),session=rows.find(x=>x.sessionId===req.params.id&&x.active);
+ if(!session)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ await updateRecord('scanner_sessions',session._id,req.user.uid,{pcLastSeenAt:new Date().toISOString()});
+ res.json({ok:true});
+});
+app.post('/api/pos/scanner/sessions/:id/connect',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const rows=await listRecords('scanner_sessions',req.user.uid),session=rows.find(x=>x.sessionId===req.params.id&&x.active);
+ if(!session)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ await updateRecord('scanner_sessions',session._id,req.user.uid,{connected:true,phoneLastSeenAt:new Date().toISOString()});
+ res.json({ok:true,connected:true});
+});
+app.post('/api/pos/scanner/sessions/:id/scans',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const rows=await listRecords('scanner_sessions',req.user.uid),session=rows.find(x=>x.sessionId===req.params.id&&x.active);
+ if(!session)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ const barcode=String(req.body?.barcode||'').trim().slice(0,128);
+ if(!barcode)return res.status(400).json({message:'Barcode is required.'});
+ await updateRecord('scanner_sessions',session._id,req.user.uid,{connected:true,phoneLastSeenAt:new Date().toISOString()});
+ const scan=await addRecord('mobile_scans',req.user.uid,{sessionId:req.params.id,barcode,status:'pending',createdAt:new Date().toISOString()});
+ res.status(201).json({ok:true,scanId:scan._id});
+});
+app.get('/api/pos/scanner/sessions/:id/scans',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const sessions=await listRecords('scanner_sessions',req.user.uid),session=sessions.find(x=>x.sessionId===req.params.id&&x.active);
+ if(!session)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ const scans=await listRecords('mobile_scans',req.user.uid);
+ res.json(scans.filter(x=>x.sessionId===req.params.id&&x.status==='pending').slice(0,30));
+});
+app.patch('/api/pos/scanner/scans/:scanId',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const status=String(req.body?.status||'');
+ if(!['processed','error'].includes(status))return res.status(400).json({message:'Invalid scan status.'});
+ const scan=await getRecord('mobile_scans',req.params.scanId);
+ if(!scan||scan.userId!==req.user.uid)return res.status(404).json({message:'Scan not found.'});
+ const updated=await updateRecord('mobile_scans',req.params.scanId,req.user.uid,{status,processedAt:new Date().toISOString(),error:status==='error'?String(req.body?.error||'Could not add barcode').slice(0,300):null});
+ res.json(updated);
+});
+app.post('/api/pos/scanner/sessions/:id/disconnect',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const rows=await listRecords('scanner_sessions',req.user.uid),session=rows.find(x=>x.sessionId===req.params.id);
+ if(session)await updateRecord('scanner_sessions',session._id,req.user.uid,{active:false,disconnectedAt:new Date().toISOString()});
+ res.json({ok:true});
+});
+
 // POS checkout is limited server-side to active Business and Pro subscriptions.
 // Stock, invoice, transaction and stock-movement records are committed atomically.
 app.post('/api/pos/sales',auth,async(req,res)=>{
@@ -373,52 +446,6 @@ app.post('/api/pos/sales',auth,async(req,res)=>{
   console.error('POS checkout failed:',error.message);
   res.status(500).json({message:'Could not complete this sale. No stock changes were saved; please try again.'});
  }finally{conn.release()}
-});
-
-
-// Secure phone scanner pairing for Business and Pro POS users.
-function requirePosPlan(req,res,next){
- const plan=String(req.user.subscriptionPlan||'').trim().toLowerCase();
- if(req.user.subscriptionStatus!=='active'||!['business','pro'].includes(plan))return res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro plans.'});
- next();
-}
-app.post('/api/pos/scanner/sessions',auth,requirePosPlan,async(req,res)=>{
- try{
-  const id=randomUUID(),now=new Date().toISOString();
-  await addRecord('scanner_sessions',req.user.uid,{userId:req.user.uid,sessionId:id,active:true,createdAt:now,lastSeenAt:now});
-  res.status(201).json({sessionId:id});
- }catch(e){console.error('Scanner session create failed:',e.message);res.status(500).json({message:'Could not create scanner pairing.'})}
-});
-app.get('/api/pos/scanner/sessions/:id',auth,requirePosPlan,async(req,res)=>{
- const session=await getRecord('scanner_sessions',req.params.id);
- if(!session||session.userId!==req.user.uid||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
- res.json({sessionId:session.sessionId,active:session.active,lastSeenAt:session.lastSeenAt});
-});
-app.post('/api/pos/scanner/sessions/:id/scans',auth,requirePosPlan,async(req,res)=>{
- const session=await getRecord('scanner_sessions',req.params.id);
- if(!session||session.userId!==req.user.uid||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
- const barcode=String(req.body?.barcode||'').trim().slice(0,128);
- if(!barcode)return res.status(400).json({message:'Barcode is required.'});
- const scan=await addRecord('mobile_scans',req.user.uid,{userId:req.user.uid,sessionId:session.sessionId,barcode,status:'pending',createdAt:new Date().toISOString()});
- await updateRecord('scanner_sessions',session._id,req.user.uid,{lastSeenAt:new Date().toISOString()});
- res.status(201).json({scanId:scan._id});
-});
-app.get('/api/pos/scanner/sessions/:id/scans',auth,requirePosPlan,async(req,res)=>{
- const session=await getRecord('scanner_sessions',req.params.id);
- if(!session||session.userId!==req.user.uid||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
- const scans=(await listRecords('mobile_scans',req.user.uid,'createdAt',false)).filter(x=>x.sessionId===session.sessionId&&x.status==='pending').slice(0,30);
- res.json(scans);
-});
-app.patch('/api/pos/scanner/scans/:scanId',auth,requirePosPlan,async(req,res)=>{
- const scan=await getRecord('mobile_scans',req.params.scanId);
- if(!scan||scan.userId!==req.user.uid)return res.status(404).json({message:'Scan not found.'});
- const updated=await updateRecord('mobile_scans',req.params.scanId,req.user.uid,{status:'processed',processedAt:new Date().toISOString()});
- res.json(updated);
-});
-app.delete('/api/pos/scanner/sessions/:id',auth,requirePosPlan,async(req,res)=>{
- const session=await getRecord('scanner_sessions',req.params.id);
- if(session&&session.userId===req.user.uid)await updateRecord('scanner_sessions',req.params.id,req.user.uid,{active:false,endedAt:new Date().toISOString()});
- res.sendStatus(204);
 });
 
 app.get('/api/health',async(_req,res)=>{try{await pool.query('SELECT 1');res.json({ok:true,service:'Ledgerly MySQL API'})}catch{res.status(503).json({ok:false,service:'Ledgerly MySQL API',message:'MySQL is unavailable.'})}});
