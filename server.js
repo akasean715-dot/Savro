@@ -332,22 +332,110 @@ function requirePosPlan(req,res){
  }
  return true;
 }
+// Persistent, business-owned Mobile Scanner pairing. Each phone receives its own
+// revocable device token; employee phones do not need separate SAVRO subscriptions.
+const scannerTokenHash=value=>crypto.createHash('sha256').update(String(value)).digest('hex');
+async function scannerOwnerCanUsePos(ownerId){const owner=await getUser(ownerId);return owner&&owner.subscriptionStatus==='active'&&['business','pro'].includes(String(owner.subscriptionPlan||'').trim().toLowerCase())?owner:null}
+async function scannerDeviceAuth(req,res,next){
+ const h=req.headers.authorization||'',token=h.startsWith('Bearer ')?h.slice(7):'';
+ if(!token)return res.status(401).json({message:'This phone is not paired. Scan the business QR code again.'});
+ try{
+  const hash=scannerTokenHash(token),devices=await listRecords('scanner_devices');
+  const device=devices.find(x=>x.tokenHash===hash&&x.active);
+  if(!device)return res.status(401).json({message:'This phone has been unpaired. Ask the owner to pair it again.'});
+  const owner=await scannerOwnerCanUsePos(device.userId);
+  if(!owner)return res.status(403).json({message:'The business POS subscription is not active.'});
+  const sessions=await listRecords('scanner_sessions',device.userId),session=sessions.find(x=>x.sessionId===device.sessionId&&x.active);
+  if(!session)return res.status(403).json({message:'The business scanner pairing has been disconnected.'});
+  await updateRecord('scanner_devices',device._id,device.userId,{lastSeenAt:new Date().toISOString()});
+  req.scannerDevice=device;req.scannerOwner=owner;req.scannerSession=session;next();
+ }catch(e){console.error('Scanner device authentication failed:',e.message);res.status(500).json({message:'Could not verify this scanner device.'})}
+}
+app.post('/api/pos/scanner/pair',async(req,res)=>{
+ try{
+  const code=String(req.body?.pairingCode||'').trim(),deviceName=String(req.body?.deviceName||'Mobile scanner').trim().slice(0,80)||'Mobile scanner';
+  if(!code||code.length>160)return res.status(400).json({message:'Invalid business pairing QR code.'});
+  const sessions=await listRecords('scanner_sessions');
+  const session=sessions.find(x=>x.pairingCode===code&&x.active);
+  if(!session)return res.status(404).json({message:'This business QR code has expired. Ask the owner to display the latest QR code.'});
+  const owner=await scannerOwnerCanUsePos(session.userId);
+  if(!owner)return res.status(403).json({message:'The owner’s Business or Pro subscription is not active.'});
+  const devices=await listRecords('scanner_devices',session.userId),active=devices.filter(x=>x.sessionId===session.sessionId&&x.active);
+  const limit=Math.max(1,Math.min(20,Number(session.deviceLimit)||5));
+  if(active.length>=limit)return res.status(409).json({code:'SCANNER_DEVICE_LIMIT',message:`This business has reached its ${limit}-device scanner limit. Ask the owner to remove an old device.`});
+  const deviceToken=crypto.randomBytes(32).toString('base64url'),now=new Date().toISOString();
+  const device=await addRecord('scanner_devices',session.userId,{userId:session.userId,sessionId:session.sessionId,deviceName,tokenHash:scannerTokenHash(deviceToken),active:true,pairedAt:now,lastSeenAt:now});
+  res.status(201).json({token:deviceToken,deviceId:device._id,deviceName,pairedAt:now,ownerName:owner.businessName||owner.name||'Business'});
+ }catch(e){console.error('Scanner pairing failed:',e.message);res.status(500).json({message:'Could not pair this phone. Please try again.'})}
+});
+app.get('/api/pos/scanner/device',scannerDeviceAuth,async(req,res)=>res.json({ok:true,deviceId:req.scannerDevice._id,deviceName:req.scannerDevice.deviceName,ownerName:req.scannerOwner.businessName||req.scannerOwner.name||'Business',pcLastSeenAt:req.scannerSession.pcLastSeenAt||null}));
+app.post('/api/pos/scanner/device/unpair',scannerDeviceAuth,async(req,res)=>{
+ await updateRecord('scanner_devices',req.scannerDevice._id,req.scannerOwner.uid,{active:false,unpairedAt:new Date().toISOString()});
+ res.json({ok:true,message:'This phone has been unpaired.'});
+});
+app.post('/api/pos/scanner/device/scans',scannerDeviceAuth,async(req,res)=>{
+ const barcode=String(req.body?.barcode||'').trim().slice(0,128);
+ if(!barcode)return res.status(400).json({message:'Barcode is required.'});
+ const now=new Date().toISOString();
+ await updateRecord('scanner_sessions',req.scannerSession._id,req.scannerOwner.uid,{connected:true,phoneLastSeenAt:now});
+ const scan=await addRecord('mobile_scans',req.scannerOwner.uid,{userId:req.scannerOwner.uid,sessionId:req.scannerSession.sessionId,deviceId:req.scannerDevice._id,barcode,status:'pending',createdAt:now});
+ res.status(201).json({ok:true,scanId:scan._id});
+});
+app.patch('/api/pos/scanner/sessions/:id/device-limit',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const limit=Number(req.body?.limit);
+ if(!Number.isInteger(limit)||limit<1||limit>20)return res.status(400).json({message:'Choose a device limit between 1 and 20.'});
+ const sessions=await listRecords('scanner_sessions',req.user.uid),session=sessions.find(x=>x.sessionId===req.params.id&&x.active);
+ if(!session)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ await updateRecord('scanner_sessions',session._id,req.user.uid,{deviceLimit:limit});
+ res.json({ok:true,deviceLimit:limit});
+});
+app.get('/api/pos/scanner/sessions/:id/devices',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const sessions=await listRecords('scanner_sessions',req.user.uid),session=sessions.find(x=>x.sessionId===req.params.id&&x.active);
+ if(!session)return res.status(404).json({message:'Scanner pairing is no longer active.'});
+ const devices=await listRecords('scanner_devices',req.user.uid);
+ res.json(devices.filter(x=>x.sessionId===session.sessionId&&x.active).map(x=>({_id:x._id,deviceName:x.deviceName,pairedAt:x.pairedAt,lastSeenAt:x.lastSeenAt})));
+});
+app.delete('/api/pos/scanner/devices/:deviceId',auth,async(req,res)=>{
+ if(!requirePosPlan(req,res))return;
+ const [rows]=await pool.query('SELECT id FROM records WHERE collection_name=? AND id=? AND user_id=? LIMIT 1',['scanner_devices',req.params.deviceId,req.user.uid]);
+ if(!rows.length)return res.status(404).json({message:'Scanner device not found.'});
+ const device=await getRecord('scanner_devices',req.params.deviceId);
+ if(!device)return res.status(404).json({message:'Scanner device not found.'});
+ await updateRecord('scanner_devices',device._id,req.user.uid,{active:false,unpairedAt:new Date().toISOString()});
+ // Rotate the invite QR after revocation so a removed employee cannot simply pair again
+ // using an old screenshot; already-paired phones keep their independent device tokens.
+ const sessions=await listRecords('scanner_sessions',req.user.uid),session=sessions.find(x=>x.sessionId===device.sessionId&&x.active);
+ if(session)await updateRecord('scanner_sessions',session._id,req.user.uid,{pairingCode:crypto.randomBytes(32).toString('base64url')});
+ res.json({ok:true,message:'Device unpaired. Share the refreshed QR code with authorized employees.'});
+});
 app.post('/api/pos/scanner/sessions',auth,async(req,res)=>{
  if(!requirePosPlan(req,res))return;
- const id=randomUUID().replace(/-/g,'');
  const now=new Date().toISOString();
- const session=await addRecord('scanner_sessions',req.user.uid,{userId:req.user.uid,active:true,connected:false,createdAt:now,pcLastSeenAt:now});
+ const existing=(await listRecords('scanner_sessions',req.user.uid)).find(x=>x.active);
+ if(existing){
+  let session=existing;
+  const patch={pcLastSeenAt:now};
+  if(!session.pairingCode)patch.pairingCode=crypto.randomBytes(32).toString('base64url');
+  if(!session.deviceLimit)patch.deviceLimit=5;
+  session=await updateRecord('scanner_sessions',session._id,req.user.uid,patch);
+  return res.json({sessionId:session.sessionId,session:session._id,active:true,connected:!!session.connected,createdAt:session.createdAt,pairingCode:session.pairingCode});
+ }
+ const id=randomUUID().replace(/-/g,'');
+ const session=await addRecord('scanner_sessions',req.user.uid,{userId:req.user.uid,active:true,connected:false,createdAt:now,pcLastSeenAt:now,pairingCode:crypto.randomBytes(32).toString('base64url'),deviceLimit:5});
  // Persist the public pairing id before returning it, so the phone cannot
  // race the first session lookup and receive a temporary 404.
- await updateRecord('scanner_sessions',session._id,req.user.uid,{sessionId:id});
- res.status(201).json({sessionId:id,session:session._id,active:true,connected:false,createdAt:now});
+ const saved=await updateRecord('scanner_sessions',session._id,req.user.uid,{sessionId:id});
+ res.status(201).json({sessionId:id,session:session._id,active:true,connected:false,createdAt:now,pairingCode:saved.pairingCode,deviceLimit:5});
 });
 app.get('/api/pos/scanner/sessions/:id',auth,async(req,res)=>{
  if(!requirePosPlan(req,res))return;
  const rows=await listRecords('scanner_sessions',req.user.uid);
- const session=rows.find(x=>x.sessionId===req.params.id);
+ let session=rows.find(x=>x.sessionId===req.params.id);
  if(!session||!session.active)return res.status(404).json({message:'Scanner pairing is no longer active.'});
- res.json({sessionId:session.sessionId,active:!!session.active,connected:!!session.connected,pcLastSeenAt:session.pcLastSeenAt||null,phoneLastSeenAt:session.phoneLastSeenAt||null});
+ if(!session.pairingCode)session=await updateRecord('scanner_sessions',session._id,req.user.uid,{pairingCode:crypto.randomBytes(32).toString('base64url'),deviceLimit:5});
+ res.json({sessionId:session.sessionId,active:!!session.active,connected:!!session.connected,pairingCode:session.pairingCode,deviceLimit:Number(session.deviceLimit)||5,pcLastSeenAt:session.pcLastSeenAt||null,phoneLastSeenAt:session.phoneLastSeenAt||null});
 });
 app.post('/api/pos/scanner/sessions/:id/heartbeat',auth,async(req,res)=>{
  if(!requirePosPlan(req,res))return;
@@ -399,7 +487,11 @@ app.patch('/api/pos/scanner/scans/:scanId',auth,async(req,res)=>{
 app.post('/api/pos/scanner/sessions/:id/disconnect',auth,async(req,res)=>{
  if(!requirePosPlan(req,res))return;
  const rows=await listRecords('scanner_sessions',req.user.uid),session=rows.find(x=>x.sessionId===req.params.id);
- if(session)await updateRecord('scanner_sessions',session._id,req.user.uid,{active:false,disconnectedAt:new Date().toISOString()});
+ if(session){
+  await updateRecord('scanner_sessions',session._id,req.user.uid,{active:false,pairingCode:null,disconnectedAt:new Date().toISOString()});
+  const devices=await listRecords('scanner_devices',req.user.uid);
+  for(const device of devices.filter(x=>x.sessionId===session.sessionId&&x.active))await updateRecord('scanner_devices',device._id,req.user.uid,{active:false,unpairedAt:new Date().toISOString()});
+ }
  res.json({ok:true});
 });
 
