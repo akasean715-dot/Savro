@@ -3,3 +3,6 @@ node_modules/
 *.log
 .DS_Store
 private-service-account.json
+
+# SAVRO Android release signing key
+/signing/

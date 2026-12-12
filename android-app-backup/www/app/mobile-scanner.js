@@ -4,7 +4,9 @@
  const deviceToken=()=>localStorage.getItem(DEVICE_KEY);
  function unlockAudio(){try{const C=window.AudioContext||window.webkitAudioContext;if(!C)return;scanAudio=scanAudio||new C();if(scanAudio.state==='suspended')scanAudio.resume().catch(()=>{})}catch{}}
  function beep(){try{unlockAudio();if(!scanAudio)return;const now=scanAudio.currentTime,o=scanAudio.createOscillator(),g=scanAudio.createGain();o.type='sine';o.frequency.value=880;g.gain.setValueAtTime(.32,now);g.gain.exponentialRampToValueAtTime(.001,now+.22);o.connect(g);g.connect(scanAudio.destination);o.start(now);o.stop(now+.23)}catch{}}
- async function api(url,options={}){const t=deviceToken();const r=await fetch(url,{...options,headers:{'Content-Type':'application/json',...(t?{Authorization:`Bearer ${t}`}:{ }),...(options.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.message||'Could not connect to SAVRO.');e.status=r.status;throw e}return d}
+ const SAVRO_API_BASE='https://savro.thedigitalstorefront.online';
+function savroApiUrl(url){return /^https?:\/\//i.test(String(url))?String(url):new URL(String(url),SAVRO_API_BASE).toString()}
+async function api(url,options={}){const t=deviceToken();const r=await fetch(savroApiUrl(url),{...options,headers:{'Content-Type':'application/json',...(t?{Authorization:`Bearer ${t}`}:{ }),...(options.headers||{})}});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.message||'Could not connect to SAVRO.');e.status=r.status;throw e}return d}
  function status(msg,connected=false,reconnecting=false){$('sessionStatus').textContent=msg;$('connectionText').textContent=connected?'Connected':reconnecting?'Reconnecting…':'Disconnected';$('connectionText').dataset.state=connected?'connected':reconnecting?'reconnecting':'disconnected'}
  function toast(msg){$('toast').textContent=msg;$('toast').classList.add('show');setTimeout(()=>$('toast').classList.remove('show'),2400)}
  async function pairIfNeeded(){
