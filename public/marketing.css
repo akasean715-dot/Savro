@@ -2,3 +2,21 @@
 @media(max-width:900px){.main-nav{gap:17px}.hero{gap:20px}.float-one{right:-3px}.how-inner{gap:45px}.trust-inner{flex-wrap:wrap;justify-content:center;padding:20px}.trust-inner>span{width:100%;text-align:center}}
 @media(max-width:680px){.wrap{width:min(100% - 34px,520px)}.site-header{height:70px;padding:0 17px}.menu-toggle{display:block;margin-left:auto;margin-right:12px}.main-nav{display:none;position:absolute;top:69px;left:0;right:0;background:#fff;padding:18px 22px 22px;border-bottom:1px solid #eceef5;box-shadow:0 12px 20px #17203b0d;flex-direction:column;gap:18px}.main-nav.open{display:flex}.header-actions{gap:10px}.header-actions .sign-in{display:none}.button-small{padding:10px 12px;font-size:11px}.brand-mark{width:36px;height:36px}.hero{grid-template-columns:1fr;padding-top:58px;padding-bottom:50px;gap:12px}.hero h1{font-size:45px;letter-spacing:-2.5px}.hero-lead{font-size:14px}.hero-visual{min-height:390px;margin:0 -5px}.dash-window{padding:16px;width:100%}.float-one{top:22px;right:0}.float-two{bottom:18px;left:0}.trust-inner{gap:10px 14px}.trust-inner b{font-size:11px}.trust-inner>span{font-size:8px}.section{padding-top:75px;padding-bottom:75px}.section-heading{margin-bottom:30px}.section-heading h2{font-size:35px}.feature-grid{grid-template-columns:1fr}.feature-large{grid-row:auto}.feature-card{min-height:220px;padding:23px}.how-section{padding:75px 0}.how-inner{grid-template-columns:1fr;gap:45px}.align-left h2{font-size:35px}.steps{margin-left:5px}.audience-section{padding-top:75px;padding-bottom:75px}.audience-grid{grid-template-columns:1fr}.audience-grid>div{padding:20px}.audience-grid b{margin-top:12px}.cta-section{padding:55px 0}.cta-inner{align-items:flex-start;flex-direction:column}.cta-inner h2{font-size:36px}.faq-section{padding-top:75px;padding-bottom:75px}.footer-top{align-items:flex-start;flex-wrap:wrap}.footer-top>p{width:100%;order:3;margin:0}.footer-links{width:100%;flex-wrap:wrap;gap:15px}.footer-bottom{gap:8px;flex-direction:column}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{transition:none!important}}
+
+/* SAVRO Windows desktop download */
+.desktop-download-section{padding:88px 0;background:linear-gradient(135deg,#f7f6ff 0%,#fff 58%,#f1f7ff 100%);border-top:1px solid #eeedf8;border-bottom:1px solid #eeedf8}
+.desktop-download-inner{display:grid;grid-template-columns:1.2fr .8fr;align-items:center;gap:64px}
+.desktop-download-copy h2{font:800 clamp(34px,4vw,47px)/1.15 Manrope;letter-spacing:-2px;margin:17px 0}
+.desktop-download-copy h2 em{color:#635bff;font-style:normal}
+.desktop-download-copy>p{max-width:540px;color:#777f94;line-height:1.8;font-size:14px}
+.desktop-download-meta{display:flex;flex-wrap:wrap;gap:9px;margin-top:22px}
+.desktop-download-meta span{padding:8px 11px;border:1px solid #e6e5f3;border-radius:30px;background:#fff;color:#626a80;font-size:11px;font-weight:700}
+.desktop-download-card{padding:30px;border:1px solid #e9e8f5;border-radius:20px;background:#fff;box-shadow:0 20px 55px #29305b12;text-align:center}
+.desktop-download-icon{width:62px;height:62px;margin:0 auto 17px;display:grid;place-items:center;border-radius:18px;background:#efedff;color:#635bff}
+.desktop-download-card h3{font:800 20px Manrope;margin:0 0 8px}
+.desktop-download-card>p{font-size:12px;line-height:1.7;color:#7b8295;margin:0 0 20px}
+.desktop-download-button{width:100%;justify-content:center;gap:10px}
+.desktop-download-card>small{display:block;margin-top:13px;color:#858ca0;font-size:10px}
+.desktop-release-link{display:inline-block;margin-top:15px;color:#635bff;font-size:11px;font-weight:700}
+@media(max-width:680px){.desktop-download-section{padding:65px 0}.desktop-download-inner{grid-template-columns:1fr;gap:30px}.desktop-download-copy h2{font-size:35px}.desktop-download-card{padding:24px}}
+
