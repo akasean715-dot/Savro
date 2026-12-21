@@ -25,16 +25,56 @@ async function initDB(){
  await pool.query(`CREATE TABLE IF NOT EXISTS records (id CHAR(36) PRIMARY KEY,collection_name VARCHAR(40) NOT NULL,user_id CHAR(36) NOT NULL,data JSON NOT NULL,created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),INDEX idx_records_owner(collection_name,user_id),CONSTRAINT fk_records_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB`);
  await pool.query(`CREATE TABLE IF NOT EXISTS plans (id CHAR(36) PRIMARY KEY,data JSON NOT NULL,created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)) ENGINE=InnoDB`);
  await pool.query(`CREATE TABLE IF NOT EXISTS password_reset_otps (email VARCHAR(255) PRIMARY KEY,otp_hash CHAR(64) NOT NULL,expires_at DATETIME(3) NOT NULL,attempts INT NOT NULL DEFAULT 0,last_sent_at DATETIME(3) NOT NULL,verified_token_hash CHAR(64) NULL,verified_expires_at DATETIME(3) NULL,request_ip VARCHAR(64) NULL,updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),INDEX idx_reset_expiry(expires_at)) ENGINE=InnoDB`);
- const [rows]=await pool.query('SELECT data FROM plans');const names=new Set(rows.map(r=>parseJSON(r.data).name));
- for(const p of [{name:'Starter',price:99,period:'monthly',interval:1,features:['Sales & expenses','Basic reports','50 invoices / month'],active:true},{name:'Business',price:249,period:'monthly',interval:1,features:['Unlimited invoices','Inventory','Profit & loss','Export reports'],active:true},{name:'Pro',price:499,period:'monthly',interval:1,features:['Everything in Business','Multi-user access','Priority support','Advanced reports'],active:true}])if(!names.has(p.name))await addPlan(p);
+ const [rows]=await pool.query('SELECT data FROM plans');const existing=new Set(rows.map(r=>{const p=parseJSON(r.data);return `${String(p.name||'').toLowerCase()}|${String(p.period||'monthly').toLowerCase()}`}));
+ const defaultPlans=[
+  {name:'Starter',price:99,period:'monthly',interval:1,features:['Sales & expenses','Basic reports','50 invoices / month'],active:true},
+  {name:'Business',price:249,period:'monthly',interval:1,features:['Unlimited invoices','Inventory','Profit & loss','Export reports','POS billing','Receipt printing'],active:true},
+  {name:'Pro',price:499,period:'monthly',interval:1,features:['Everything in Business','Multi-user access','Priority support','Advanced reports'],active:true},
+  {name:'Business',price:2490,period:'yearly',interval:1,features:['Unlimited invoices','Inventory','Profit & loss','Export reports','POS billing','Receipt printing'],active:true},
+  {name:'Pro',price:4990,period:'yearly',interval:1,features:['Everything in Business','Multi-user access','Priority support','Advanced reports'],active:true}
+ ];
+ for(const p of defaultPlans){const key=`${p.name.toLowerCase()}|${p.period}`;if(!existing.has(key)){await addPlan(p);existing.add(key)}}
 }
 const dateISO=v=>{if(!v)return null;const d=new Date(v);return Number.isNaN(d.getTime())?null:d.toISOString()};
 // Parse YYYY-MM-DD as a local calendar date to avoid UTC timezone month-boundary errors.
 const recordDate=v=>{if(!v)return null;if(v instanceof Date)return Number.isNaN(v.getTime())?null:v;const raw=String(v);const m=raw.match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);const d=m?new Date(Number(m[1]),Number(m[2])-1,Number(m[3])):new Date(v);return Number.isNaN(d.getTime())?null:d};
 const isPaidRecord=x=>['paid','complete','completed','received'].includes(String(x.paymentStatus??x.status??'').trim().toLowerCase());
 const recordType=x=>String(x.type??x.kind??'').trim().toLowerCase();
-function userShape(row){const p=parseJSON(row.profile)||{};const trialEnd=p.trialEndsAt?new Date(p.trialEndsAt):null;const trialExpired=p.subscriptionStatus==='trial'&&trialEnd&&Number.isFinite(trialEnd.getTime())&&trialEnd.getTime()<=Date.now();return {_id:row.id,uid:row.id,email:row.email,role:row.role,...p,trialExpired:Boolean(trialExpired),trialDaysRemaining:p.subscriptionStatus==='trial'&&trialEnd&&!trialExpired?Math.max(0,Math.ceil((trialEnd.getTime()-Date.now())/86400000)):0,createdAt:dateISO(row.created_at),updatedAt:dateISO(row.updated_at)}}
-async function getUser(id){const [r]=await pool.query('SELECT * FROM users WHERE id=?',[id]);return r.length?userShape(r[0]):null}
+
+function hasPaidSubscriptionAccess(user){
+ if(!user)return false;
+ const status=String(user.subscriptionStatus||'').toLowerCase();
+ const rawEnd=user.subscriptionEndsAt;
+ if(!rawEnd)return status==='active';
+ const end=new Date(rawEnd);
+ if(!Number.isFinite(end.getTime()))return status==='active';
+ return ['active','cancelled'].includes(status)&&end.getTime()>Date.now();
+}
+
+function userShape(row){
+ const p=parseJSON(row.profile)||{};
+ const trialEnd=p.trialEndsAt?new Date(p.trialEndsAt):null;
+ const trialExpired=p.subscriptionStatus==='trial'&&trialEnd&&Number.isFinite(trialEnd.getTime())&&trialEnd.getTime()<=Date.now();
+ const subscriptionEnd=p.subscriptionEndsAt?new Date(p.subscriptionEndsAt):null;
+ const subscriptionExpired=['active','cancelled'].includes(p.subscriptionStatus)&&subscriptionEnd&&Number.isFinite(subscriptionEnd.getTime())&&subscriptionEnd.getTime()<=Date.now();
+ return {
+  _id:row.id,
+  uid:row.id,
+  email:row.email,
+  role:row.role,
+  ...p,
+  trialExpired:Boolean(trialExpired),
+  subscriptionExpired:Boolean(subscriptionExpired),
+  trialDaysRemaining:p.subscriptionStatus==='trial'&&trialEnd&&!trialExpired?Math.max(0,Math.ceil((trialEnd.getTime()-Date.now())/86400000)):0,
+  createdAt:dateISO(row.created_at),
+  updatedAt:dateISO(row.updated_at)
+ };
+}
+async function getUser(id){
+ const [r]=await pool.query('SELECT * FROM users WHERE id=?',[id]);
+ return r.length?userShape(r[0]):null;
+}
+
 async function getRecord(collection,id){const [r]=await pool.query('SELECT * FROM records WHERE collection_name=? AND id=?',[collection,id]);if(!r.length)return null;return {_id:r[0].id,...parseJSON(r[0].data),userId:r[0].user_id,createdAt:dateISO(r[0].created_at),updatedAt:dateISO(r[0].updated_at)}}
 async function listRecords(collection,userId=null,order='createdAt',desc=true){let q='SELECT * FROM records WHERE collection_name=?',args=[collection];if(userId){q+=' AND user_id=?';args.push(userId)}q+=` ORDER BY ${order==='date' ? "JSON_UNQUOTE(JSON_EXTRACT(data, '$.date'))" : order==='name' ? "JSON_UNQUOTE(JSON_EXTRACT(data, '$.name'))" : 'created_at'} ${desc?'DESC':'ASC'}`;const [rows]=await pool.query(q,args);return rows.map(r=>({_id:r.id,...parseJSON(r.data),createdAt:dateISO(r.created_at),updatedAt:dateISO(r.updated_at)}))}
 async function addRecord(collection,userId,data){const id=randomUUID();await pool.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[id,collection,userId,JSON.stringify(data)]);return getRecord(collection,id)}
@@ -43,7 +83,49 @@ async function getPlan(id){const [r]=await pool.query('SELECT * FROM plans WHERE
 async function listPlans(desc=false){const [rows]=await pool.query('SELECT * FROM plans');return rows.map(r=>({_id:r.id,...parseJSON(r.data),createdAt:dateISO(r.created_at),updatedAt:dateISO(r.updated_at)})).sort((a,b)=>desc?new Date(b.createdAt)-new Date(a.createdAt):Number(a.price)-Number(b.price))}
 async function addPlan(data){const id=randomUUID();await pool.query('INSERT INTO plans(id,data) VALUES(?,?)',[id,JSON.stringify(data)]);return getPlan(id)}
 async function updatePlan(id,patch){const old=await getPlan(id);if(!old)return null;const next={...old,...patch};delete next._id;delete next.createdAt;delete next.updatedAt;await pool.query('UPDATE plans SET data=? WHERE id=?',[JSON.stringify(next),id]);return getPlan(id)}
-async function auth(req,res,next){const h=req.headers.authorization||'',token=h.startsWith('Bearer ')?h.slice(7):null;if(!token)return res.status(401).json({message:'Please sign in.'});try{const decoded=jwt.verify(token,process.env.JWT_SECRET);const user=await getUser(decoded.sub);if(!user)return res.status(401).json({message:'Account not found.'});req.user=user;const trialEnd=user.trialEndsAt?new Date(user.trialEndsAt):null;const trialExpired=user.subscriptionStatus==='trial'&&trialEnd&&Number.isFinite(trialEnd.getTime())&&trialEnd.getTime()<=Date.now();const validTrial=user.subscriptionStatus==='trial'&&trialEnd&&Number.isFinite(trialEnd.getTime())&&trialEnd.getTime()>Date.now();const readOnly=user.subscriptionStatus!=='active'&&!validTrial;const billingEndpoint=['/api/subscriptions/create','/api/subscriptions/cancel','/api/subscriptions/select','/api/subscriptions/verify'].includes(req.path);if(user.role!=='admin'&&readOnly&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!billingEndpoint)return res.status(403).json({code:'TRIAL_READ_ONLY',message:trialExpired?'Your 30-day free trial has ended. Your records are safe and can still be viewed, but changes are disabled until a paid plan is activated.':'Your account is read-only until a valid trial is active or a paid subscription is activated.'});next()}catch{return res.status(401).json({message:'Session expired. Please sign in again.'})}}
+
+async function auth(req,res,next){
+ const h=req.headers.authorization||'';
+ const token=h.startsWith('Bearer ')?h.slice(7):null;
+ if(!token)return res.status(401).json({message:'Please sign in.'});
+
+ try{
+  const decoded=jwt.verify(token,process.env.JWT_SECRET);
+  const user=await getUser(decoded.sub);
+  if(!user)return res.status(401).json({message:'Account not found.'});
+
+  req.user=user;
+
+  const trialEnd=user.trialEndsAt?new Date(user.trialEndsAt):null;
+  const validTrial=user.subscriptionStatus==='trial'&&trialEnd&&Number.isFinite(trialEnd.getTime())&&trialEnd.getTime()>Date.now();
+
+  const validPaid=hasPaidSubscriptionAccess(user);
+  const readOnly=!validPaid&&!validTrial;
+
+  const billingEndpoint=[
+   '/api/subscriptions/create',
+   '/api/subscriptions/cancel',
+   '/api/subscriptions/select',
+   '/api/subscriptions/verify'
+  ].includes(req.path);
+
+  if(user.role!=='admin'&&readOnly&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!billingEndpoint){
+   return res.status(403).json({
+    code:'TRIAL_READ_ONLY',
+    message:user.subscriptionExpired
+     ?'Your paid subscription has expired. Your records are safe and can still be viewed, but changes are disabled until you renew.'
+     :user.trialExpired
+      ?'Your 30-day free trial has ended. Your records are safe and can still be viewed, but changes are disabled until a paid plan is activated.'
+      :'Your account is read-only until a valid trial is active or a paid subscription is activated.'
+   });
+  }
+
+  next();
+ }catch{
+  return res.status(401).json({message:'Session expired. Please sign in again.'});
+ }
+}
+
 function adminOnly(req,res,next){if(req.user.role!=='admin')return res.status(403).json({message:'Admin access required.'});next()}
 // Support authentication verifies the normal Savro login without applying subscription read-only rules.
 // Customers must still be able to contact support even if their trial or subscription has expired.
@@ -113,7 +195,79 @@ app.get('/api/stock-movements',auth,async(req,res)=>{const rows=await listRecord
 app.post('/api/products/:id/stock-movements',auth,async(req,res)=>{const b=req.body||{},type=String(b.type||'');if(!['stock_in','adjustment'].includes(type))return res.status(400).json({message:'Choose stock in or adjustment.'});const qty=Number(b.quantity);if(!Number.isFinite(qty)||qty<=0)return res.status(400).json({message:'Quantity must be greater than zero.'});if(typeof b.reason!=='string'||!b.reason.trim())return res.status(400).json({message:'A reason is required.'});const conn=await pool.getConnection();try{await conn.beginTransaction();const [rows]=await conn.query('SELECT id,user_id,data FROM records WHERE id=? AND collection_name=? AND user_id=? FOR UPDATE',[req.params.id,'products',req.user.uid]);if(!rows.length){await conn.rollback();return res.status(404).json({message:'Product not found.'})}const product={_id:rows[0].id,...parseJSON(rows[0].data)};const previous=Number(product.stock)||0;const delta=type==='stock_in'?qty:Number(b.direction)==='-1'?-qty:qty;const next=previous+delta;if(next<0){await conn.rollback();return res.status(400).json({message:'Stock cannot become negative.'})}const data={...parseJSON(rows[0].data),stock:next};await conn.query('UPDATE records SET data=? WHERE id=? AND collection_name=? AND user_id=?',[JSON.stringify(data),req.params.id,'products',req.user.uid]);const movement={userId:req.user.uid,productId:req.params.id,productName:product.name||'',sku:product.sku||'',type,quantity:Math.abs(delta),change:delta,previousStock:previous,newStock:next,reason:b.reason.trim().slice(0,500),date:new Date().toISOString()};const movementId=randomUUID();await conn.query('INSERT INTO records(id,collection_name,user_id,data) VALUES(?,?,?,?)',[movementId,'stock_movements',req.user.uid,JSON.stringify(movement)]);await conn.commit();res.status(201).json({_id:movementId,...movement})}catch(e){await conn.rollback();console.error('Stock movement failed:',e.message);res.status(500).json({message:'Could not update stock. Please try again.'})}finally{conn.release()}});
 app.get('/api/reports',auth,async(req,res)=>{const [tx,invoices]=await Promise.all([listRecords('transactions',req.user.uid,'date'),listRecords('invoices',req.user.uid,'date')]);const paid=tx.filter(x=>recordType(x)==='income'&&isPaidRecord(x)),expensesRows=tx.filter(x=>recordType(x)==='expense'&&isPaidRecord(x)),income=paid.reduce((a,x)=>a+Number(x.amount||0),0),expenses=expensesRows.reduce((a,x)=>a+Number(x.amount||0),0),byCategory={},byPaymentMethod={},monthly={};for(const x of expensesRows)byCategory[x.category||'Other']=(byCategory[x.category||'Other']||0)+Number(x.amount||0);for(const x of paid){const method=String(x.paymentMethod||'other').toUpperCase();byPaymentMethod[method]=(byPaymentMethod[method]||0)+Number(x.amount||0);const d=recordDate(x.date||x.createdAt);if(d){const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;monthly[key]??={month:key,income:0,expenses:0};monthly[key].income+=Number(x.amount||0)}}for(const x of expensesRows){const d=recordDate(x.date||x.createdAt);if(d){const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;monthly[key]??={month:key,income:0,expenses:0};monthly[key].expenses+=Number(x.amount||0)}}const posInvoices=invoices.filter(i=>i.source==='pos'),posSales=posInvoices.length,posRevenue=posInvoices.filter(i=>i.status==='paid').reduce((a,i)=>a+Number(i.total||0),0),pendingPos=posInvoices.filter(i=>i.status!=='paid').reduce((a,i)=>a+Number(i.total||0),0);res.json({income,expenses,profit:income-expenses,byCategory,transactionCount:tx.length,posSales,posRevenue,pendingPos,byPaymentMethod,monthly:Object.values(monthly).sort((a,b)=>a.month.localeCompare(b.month)).slice(-12),invoiceCount:invoices.length})});
 app.get('/api/plans',async(_req,res)=>res.json((await listPlans()).filter(p=>p.active)));
-app.post('/api/subscriptions/select',auth,async(req,res)=>{try{const plan=await getPlan(String(req.body?.planId||''));if(!plan||!plan.active)return res.status(404).json({message:'Plan not found.'});if(req.user.role==='admin')return res.status(400).json({message:'Admin accounts do not need a customer subscription.'});await updateUserProfile(req.user.uid,{subscriptionPlan:plan.name,selectedPlanId:plan._id,subscriptionStatus:'pending_payment',razorpaySubscriptionId:null,subscriptionEndsAt:null});res.json({user:safeUser(await getUser(req.user.uid)),message:'Plan selected. Paid access remains locked until payment is verified.'})}catch(e){console.error('Plan selection failed:',e.message);res.status(500).json({message:'Could not save your plan selection.'})}});
+
+app.post('/api/subscriptions/select',auth,async(req,res)=>{
+ try{
+  const plan=await getPlan(String(req.body?.planId||''));
+  if(!plan||!plan.active)return res.status(404).json({message:'Plan not found.'});
+  if(req.user.role==='admin')return res.status(400).json({message:'Admin accounts do not need a customer subscription.'});
+
+  // Never interrupt a currently paid billing period.
+  if(hasPaidSubscriptionAccess(req.user)){
+   return res.status(409).json({
+    code:'SUBSCRIPTION_STILL_ACTIVE',
+    message:'Your current subscription is still paid and active. You can choose another plan after your current billing period ends.'
+   });
+  }
+
+  // Resolve an old subscription directly with Razorpay before allowing renewal.
+  if(req.user.razorpaySubscriptionId){
+   if(!razorpay){
+    return res.status(503).json({message:'Subscription renewal cannot be checked right now. Please try again later.'});
+   }
+
+   let oldSubscription;
+   try{
+    oldSubscription=await razorpay.subscriptions.fetch(req.user.razorpaySubscriptionId);
+   }catch(fetchError){
+    console.error('Previous subscription lookup failed:',fetchError.message);
+    return res.status(409).json({
+     code:'SUBSCRIPTION_NEEDS_RESOLUTION',
+     message:'We could not confirm the status of your previous subscription. Please try again later or contact SAVRO support.'
+    });
+   }
+
+   const oldStatus=String(oldSubscription?.status||'').toLowerCase();
+   const terminalStatuses=['cancelled','completed','expired'];
+
+   if(!terminalStatuses.includes(oldStatus)){
+    return res.status(409).json({
+     code:'SUBSCRIPTION_NEEDS_RESOLUTION',
+     message:'Your previous Razorpay subscription is not confirmed as ended. Please resolve it before starting another subscription.'
+    });
+   }
+
+   // Clear the old ID only after Razorpay confirms it has ended.
+   await updateUserProfile(req.user.uid,{
+    razorpaySubscriptionId:null,
+    subscriptionStatus:'none',
+    subscriptionEndsAt:null
+   });
+
+   req.user.razorpaySubscriptionId=null;
+   req.user.subscriptionStatus='none';
+   req.user.subscriptionEndsAt=null;
+   req.user.subscriptionExpired=false;
+  }
+
+  await updateUserProfile(req.user.uid,{
+   subscriptionPlan:plan.name,
+   selectedPlanId:plan._id,
+   subscriptionStatus:'pending_payment',
+   razorpaySubscriptionId:null,
+   subscriptionEndsAt:null
+  });
+
+  res.json({
+   user:safeUser(await getUser(req.user.uid)),
+   message:'Plan selected. Paid access remains locked until payment is verified.'
+  });
+ }catch(e){
+  console.error('Plan selection failed:',e.message);
+  res.status(500).json({message:'Could not save your plan selection.'});
+ }
+});
+
 
 app.post('/api/subscriptions/create', auth, async (req, res) => {
   try {
@@ -129,20 +283,42 @@ app.post('/api/subscriptions/create', auth, async (req, res) => {
       return res.status(404).json({ message: 'Plan not found.' });
     }
 
+    if (req.user.role === 'admin') {
+      return res.status(400).json({ message: 'Admin accounts do not need a customer subscription.' });
+    }
+    if (hasPaidSubscriptionAccess(req.user)) {
+      return res.status(409).json({ message: 'Your current subscription is still active. You can start another plan after the current paid period ends.' });
+    }
+    if (req.user.razorpaySubscriptionId && ['pending_payment', 'past_due'].includes(String(req.user.subscriptionStatus || '').toLowerCase())) {
+      return res.status(409).json({ message: 'Your previous subscription needs to be resolved before starting another checkout. Please contact SAVRO support.' });
+    }
+    if (req.user.selectedPlanId !== plan._id) {
+      return res.status(409).json({ message: 'Please select this plan again before starting checkout.' });
+    }
+
     const price = Number(plan.price);
+    const period = String(plan.period || 'monthly').toLowerCase();
+    const interval = Number(plan.interval || 1);
 
     if (!Number.isFinite(price) || price <= 0) {
       return res.status(400).json({ message: 'This plan has an invalid price.' });
     }
+    if (!['monthly', 'yearly'].includes(period) || !Number.isInteger(interval) || interval < 1) {
+      return res.status(400).json({ message: 'This plan has an invalid billing period.' });
+    }
 
-    // Create a new Razorpay plan when the saved price changes.
+    // Razorpay total_count is the number of charges, not the service duration
+    // granted by one charge. Cap the recurring schedule at roughly 10 years.
+    const totalCount = Math.max(1, Math.floor((period === 'yearly' ? 10 : 120) / interval));
+
+    // Create a new Razorpay plan when the saved price or billing schedule changes.
     // Existing Razorpay plans and subscriptions are not modified.
     let planId = plan.razorpayPlanId;
 
-    if (!planId || Number(plan.razorpayPlanPrice) !== price) {
+    if (!planId || Number(plan.razorpayPlanPrice) !== price || plan.razorpayPlanPeriod !== period || Number(plan.razorpayPlanInterval || 1) !== interval) {
       const rp = await razorpay.plans.create({
-        period: plan.period || 'monthly',
-        interval: plan.interval || 1,
+        period,
+        interval,
         item: {
           name: `Savro ${plan.name}`,
           amount: Math.round(price * 100),
@@ -155,18 +331,21 @@ app.post('/api/subscriptions/create', auth, async (req, res) => {
 
       await updatePlan(plan._id, {
         razorpayPlanId: planId,
-        razorpayPlanPrice: price
+        razorpayPlanPrice: price,
+        razorpayPlanPeriod: period,
+        razorpayPlanInterval: interval
       });
     }
 
     const sub = await razorpay.subscriptions.create({
       plan_id: planId,
-      total_count: 120,
+      total_count: totalCount,
       quantity: 1,
       customer_notify: true,
       notes: {
         userId: req.user.uid,
-        plan: plan.name
+        plan: plan.name,
+        billingPeriod: period
       }
     });
 
@@ -324,18 +503,28 @@ try {
 
 // POS scanner pairing and scan queue. Sessions are stored per SAVRO account in MySQL,
 // so the phone never depends on the old Firebase scanner collections.
+
 function requirePosPlan(req,res){
  const plan=String(req.user.subscriptionPlan||'').trim().toLowerCase();
- if(req.user.subscriptionStatus!=='active'||!['business','pro'].includes(plan)){
-  res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro plans.'});
+ if(!hasPaidSubscriptionAccess(req.user)||!['business','pro'].includes(plan)){
+  res.status(403).json({
+   code:'POS_PLAN_REQUIRED',
+   message:'POS Billing is available on active Business and Pro subscriptions.'
+  });
   return false;
  }
  return true;
 }
+
 // Persistent, business-owned Mobile Scanner pairing. Each phone receives its own
 // revocable device token; employee phones do not need separate SAVRO subscriptions.
 const scannerTokenHash=value=>crypto.createHash('sha256').update(String(value)).digest('hex');
-async function scannerOwnerCanUsePos(ownerId){const owner=await getUser(ownerId);return owner&&owner.subscriptionStatus==='active'&&['business','pro'].includes(String(owner.subscriptionPlan||'').trim().toLowerCase())?owner:null}
+
+async function scannerOwnerCanUsePos(ownerId){
+ const owner=await getUser(ownerId);
+ return owner&&hasPaidSubscriptionAccess(owner)&&['business','pro'].includes(String(owner.subscriptionPlan||'').trim().toLowerCase())?owner:null;
+}
+
 async function scannerDeviceAuth(req,res,next){
  const h=req.headers.authorization||'',token=h.startsWith('Bearer ')?h.slice(7):'';
  if(!token)return res.status(401).json({message:'This phone is not paired. Scan the business QR code again.'});
@@ -499,7 +688,7 @@ app.post('/api/pos/scanner/sessions/:id/disconnect',auth,async(req,res)=>{
 // Stock, invoice, transaction and stock-movement records are committed atomically.
 app.post('/api/pos/sales',auth,async(req,res)=>{
  const plan=String(req.user.subscriptionPlan||'').trim().toLowerCase();
- if(req.user.subscriptionStatus!=='active'||!['business','pro'].includes(plan))return res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro plans.'});
+  if(!hasPaidSubscriptionAccess(req.user)||!['business','pro'].includes(plan))return res.status(403).json({code:'POS_PLAN_REQUIRED',message:'POS Billing is available on active Business and Pro subscriptions.'});
  const b=req.body||{},rawItems=Array.isArray(b.items)?b.items:[];
  const customerName=String(b.customerName||'Walk-in customer').trim().slice(0,120);
  const paymentStatus=String(b.paymentStatus||'paid').toLowerCase(),paymentMethod=String(b.paymentMethod||'cash').toLowerCase();
