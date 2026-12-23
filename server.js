@@ -13,7 +13,17 @@ import { initializeSupport } from './support-integration.js';
 
 const app=express(), PORT=Number(process.env.PORT||3000), ROOT_DIR=path.dirname(fileURLToPath(import.meta.url)), PUBLIC_DIR=path.join(ROOT_DIR,'public');
 if(!process.env.JWT_SECRET || process.env.JWT_SECRET.length<32) throw new Error('Set JWT_SECRET to a random secret of at least 32 characters in .env.');
-const pool=mysql.createPool({host:process.env.MYSQL_HOST||'127.0.0.1',port:Number(process.env.MYSQL_PORT||3306),user:process.env.MYSQL_USER||'root',password:process.env.MYSQL_PASSWORD||'',database:process.env.MYSQL_DATABASE||'ledgerly',waitForConnections:true,connectionLimit:10,decimalNumbers:true});
+const pool=mysql.createPool({
+  host:process.env.MYSQL_HOST||'127.0.0.1',
+  port:Number(process.env.MYSQL_PORT||3306),
+  user:process.env.MYSQL_USER||'root',
+  password:process.env.MYSQL_PASSWORD||'',
+  database:process.env.MYSQL_DATABASE||'ledgerly',
+  ssl:process.env.MYSQL_SSL==='true'?{minVersion:'TLSv1.2'}:undefined,
+  waitForConnections:true,
+  connectionLimit:10,
+  decimalNumbers:true
+});
 const razorpay=process.env.RAZORPAY_KEY_ID&&process.env.RAZORPAY_KEY_SECRET?new Razorpay({key_id:process.env.RAZORPAY_KEY_ID,key_secret:process.env.RAZORPAY_KEY_SECRET}):null;
 if(process.env.CORS_ORIGIN){const origins=process.env.CORS_ORIGIN.split(',').map(x=>x.trim()).filter(Boolean);app.use(cors({origin(o,cb){if(!o||origins.includes(o))return cb(null,true);cb(new Error('Origin is not allowed by CORS.'));}}));}
 app.disable('x-powered-by');app.use((req,res,next)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');res.setHeader('X-Frame-Options','DENY');res.setHeader('Cache-Control','no-store');next()});
